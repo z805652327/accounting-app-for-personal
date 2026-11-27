@@ -65,10 +65,12 @@ export const useTransactionStore = defineStore('transactions', () => {
     subjectId?: number
     accountId?: number
     txType?: string
+    /** 上限保护：搜索页原先不传 limit，1 万笔会渲染 5 万个 DOM 节点（审查 D 的 C3） */
+    limit?: number
   }) {
     const db = await getDatabase()
     const repo = new TransactionRepository(db)
-    return repo.findDetails(filters)
+    return repo.findDetails({ limit: 500, ...filters })
   }
 
   async function softDelete(id: number) {

@@ -92,9 +92,9 @@ async function load(id: number) {
       'SELECT id, code, name FROM accounting_subjects'
     )
     subjectNames.value = new Map(subs.map(s => [s.id, `${s.code} ${s.name}`]))
-    // Reload detail
-    const all = await repo.findDetails({ limit: 1000 })
-    tx.value = all.find(d => d.id === id) || null
+    // 按 id 单行查询（带科目/账户名）。旧写法为拿 1 行把前 1000 行全查出来，
+    // 交易超过 1000 笔时 find 不到自己 → 详情页空白（审查 D 的 C3）。
+    tx.value = await repo.findDetailById(id)
   }
 }
 

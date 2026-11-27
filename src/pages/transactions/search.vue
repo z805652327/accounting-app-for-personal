@@ -19,7 +19,7 @@
     </div>
 
     <div class="section">
-      <div class="section-title" v-if="results.length">共 {{ results.length }} 条结果<span v-if="activeTxType">（{{ txTypeLabel(activeTxType) }}）</span></div>
+      <div class="section-title" v-if="results.length">共 {{ results.length }} 条结果<span v-if="activeTxType">（{{ txTypeLabel(activeTxType) }}）</span><span v-if="results.length >= 500">（已达 500 条上限，请追加筛选条件）</span></div>
       <div v-for="tx in results" :key="tx.id" class="tx-item" @click="viewTx(tx)">
         <div class="tx-left">
           <span class="tx-subject">{{ tx.subjectName }}</span>

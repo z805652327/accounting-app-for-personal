@@ -39,6 +39,24 @@ export class TransactionRepository {
     )
   }
 
+  /**
+   * 单行详情（带科目名 / 账户名）。
+   * 详情页原先用 `findDetails({ limit: 1000 })` 再 `find(id)`，交易超过 1000 笔时
+   * 目标行不在窗口里 → 详情页空白（审查 D 的 C3）。
+   */
+  async findDetailById(id: number): Promise<TransactionDetail | null> {
+    return this.db.queryOne<TransactionDetail>(
+      `SELECT t.*, s.name as subjectName,
+        a1.name as accountName, a2.name as toAccountName
+       FROM transactions t
+       LEFT JOIN accounting_subjects s ON t.subject_id = s.id
+       LEFT JOIN accounts a1 ON t.account_id = a1.id
+       LEFT JOIN accounts a2 ON t.to_account_id = a2.id
+       WHERE t.id = ?`,
+      [id]
+    )
+  }
+
   async findDetails(filters: {
     startDate?: string
     endDate?: string
