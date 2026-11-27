@@ -5,9 +5,20 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
     <meta name="theme-color" content="#F2EFE9" />
     <title>FinBook · 个人账本</title>
+    <!-- BF-05: 远程字体异步加载。原先的 <link rel="stylesheet"> 是渲染阻塞样式表，
+         国内丢包时 TCP 超时会让 #splash 都画不出来（白屏 10s+）。
+         media="print" → 浏览器不拿它阻塞渲染；onload 落地后切回 all 生效。
+         <noscript> 兜底；App 内也无需该字体即可正常排版（见 #splash 的本地字体栈）。 -->
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Noto+Serif+SC:wght@400;600;700&display=swap" rel="stylesheet">
+    <link
+      rel="stylesheet"
+      href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Noto+Serif+SC:wght@400;600;700&display=swap"
+      media="print"
+      onload="this.media='all'">
+    <noscript>
+      <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Noto+Serif+SC:wght@400;600;700&display=swap">
+    </noscript>
     <style>
       /* Splash screen — shown instantly while JS/WASM loads */
       #splash {
@@ -16,7 +27,8 @@
         background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 256 256' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.75' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.022'/%3E%3C/svg%3E");
         display: flex; flex-direction: column;
         align-items: center; justify-content: center;
-        font-family: 'Noto Serif SC', serif;
+        /* BF-05: 主字体栈全部本地化，首屏绝不等待远程字体（Noto Serif SC 仅作为本地已有字体兜底） */
+        font-family: -apple-system, 'PingFang SC', 'Microsoft YaHei', 'Songti SC', 'Noto Serif SC', serif;
         transition: opacity 0.3s ease;
       }
       #splash.hide { opacity: 0; pointer-events: none; }
@@ -31,6 +43,30 @@
         var s = document.getElementById('splash');
         if (s) { s.classList.add('hide'); setTimeout(function() { s.remove(); }, 350); }
       };
+    </script>
+    <script>
+      // 仅开发期兜底（生产行为不变）：8 秒还没挂载 → 强制移除 splash 并把真实错误打到控制台。
+      // 判定“dev”的两种方式，都不依赖构建期替换（这段是 classic inline script，vite 不做
+      // import.meta.env 替换；改用 module script 会被 vite 抽成额外 chunk，为一个调试兜底不值）：
+      //   1) http + localhost / 127.0.0.1 —— vite dev server（5173）与 electron dev（VITE_DEV_PORT）都是这个形态
+      //   2) 显式 ?splash-debug
+      // 生产 Electron 是 file://（hostname 为空）、生产 Capacitor 是 https://localhost（protocol 不是 http），两者都不命中。
+      (function() {
+        var isHttp = location.protocol === 'http:';
+        var isLoopback = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname);
+        var isDevLike = (isHttp && isLoopback) || location.search.indexOf('splash-debug') !== -1;
+        if (!isDevLike) return;
+        setTimeout(function() {
+          if (!document.getElementById('splash')) return;
+          var appEl = document.getElementById('app');
+          console.error(
+            '[FinBook][dev] 8s 内 Vue 未挂载，强制移除 splash。' +
+            '多半是主 JS 加载失败（file:// 下 /assets/ 绝对路径 404 就是这个症状）或 main.ts 抛错。' +
+            ' #app 子节点数 = ' + (appEl ? appEl.childNodes.length : 'missing')
+          );
+          window.__hideSplash();
+        }, 8000);
+      })();
     </script>
   </head>
   <body>

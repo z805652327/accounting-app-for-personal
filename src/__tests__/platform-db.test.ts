@@ -3,6 +3,18 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 // ============================================================
 // Mock plus.sqlite for AppDatabase
 // ============================================================
+
+/**
+ * plus.sqlite 的返回形态。仅用于给 mock 标注类型（运行时无影响）：
+ * 不标的话 `data: [{ id: lastId }]` 会被推断成 `{ id: number }[]`，后续再用别的行形状
+ * 赋值就会报 TS2322；`type: 'success' as const` 也会收窄成字面量联合。
+ */
+type PlusSqliteResult =
+  | { type: 'success'; message?: string; data?: any[] }
+  | { type: 'fail'; message?: string; data?: any[] }
+
+type PlusSqliteParams = { name: string; sql: string; values?: any[] }
+
 function createMockPlusSqlite() {
   const tables: Map<string, Map<string, any[][]>> = new Map()
   let lastId = 0
@@ -16,7 +28,7 @@ function createMockPlusSqlite() {
     isOpenDatabase: () => true,
     openDatabase: () => {},
     closeDatabase: () => {},
-    executeSql: async (params: { name: string; sql: string; values?: any[] }) => {
+    executeSql: async (params: PlusSqliteParams): Promise<PlusSqliteResult> => {
       const sqlUpper = params.sql.trim().toUpperCase()
       if (sqlUpper.startsWith('INSERT')) {
         lastId++
@@ -33,7 +45,7 @@ function createMockPlusSqlite() {
       }
       return { type: 'success' as const }
     },
-    selectSql: async (params: { name: string; sql: string; values?: any[] }) => {
+    selectSql: async (params: PlusSqliteParams): Promise<PlusSqliteResult> => {
       if (params.sql.toUpperCase().includes('LAST_INSERT_ROWID')) {
         return { type: 'success' as const, data: [{ id: lastId }] }
       }
@@ -48,10 +60,14 @@ function createMockPlusSqlite() {
 function createMockElectronDB() {
   let lastId = 0
   return {
-    execute: async () => {},
-    query: async () => [],
-    queryOne: async () => null,
-    insert: async () => ++lastId,
+    // 第一个参数写必填、类型放宽到 string|any[]：测试里既会用 0 参箭头函数覆盖，
+    // 也会用 `(sql: string) => …` 覆盖，两种都必须可赋值。
+    // （写成可选参数 `_sql?: string` 会让 `(sql: string)` 的赋值因
+    //  strictFunctionTypes 的逆变检查失败。）
+    execute: async (_sql: string, _params?: any[]): Promise<void> => {},
+    query: async (_sql: string, _params?: any[]): Promise<any[]> => [],
+    queryOne: async (_sql: string, _params?: any[]): Promise<any> => null,
+    insert: async (_sql: string, _params?: any[]): Promise<number> => ++lastId,
   }
 }
 
@@ -207,7 +223,7 @@ describe('ElectronDatabase', () => {
     mockElectron.queryOne = async () => ({ id: 42, value: 'found' })
     const { ElectronDatabase } = await import('@/database/sqlite-electron')
     const db = new ElectronDatabase()
-    const row = await db.queryOne('SELECT * FROM t WHERE id = 1')
+    const row = await db.queryOne<{ id: number; value: string }>('SELECT * FROM t WHERE id = 1')
     expect(row!.id).toBe(42)
   })
 

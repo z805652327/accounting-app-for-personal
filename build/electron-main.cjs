@@ -7,6 +7,19 @@ let dbPath = ''
 let db = null
 let inTransaction = false
 
+/**
+ * sql.js 的 `db.export()` 内部是 close+reopen：执行后**所有 per-connection PRAGMA 归零**
+ * （实测 init 后 `foreign_keys` = 1 → `export()` 之后 = 0）。
+ * 和 src/database/sqlite-h5.ts 的 REQUIRED_PRAGMAS/applyPragmas() 保持同一份清单：
+ * 落盘之后必须重设，否则 init 时下发的 `foreign_keys=ON` 会被本进程的第一次 saveDatabase()
+ * 自己抹掉，Electron 端的外键就只在"事务内窗口"生效。
+ */
+const REQUIRED_PRAGMAS = ['PRAGMA foreign_keys=ON']
+
+function applyPragmas(target) {
+  for (const pragma of REQUIRED_PRAGMAS) target.run(pragma)
+}
+
 async function initDatabase() {
   const initSqlJs = require('sql.js')
   const SQL = await initSqlJs({
@@ -18,12 +31,14 @@ async function initDatabase() {
   }
   db = saved ? new SQL.Database(new Uint8Array(saved)) : new SQL.Database()
   db.run('PRAGMA journal_mode=WAL')
-  db.run('PRAGMA foreign_keys=ON')
+  applyPragmas(db)
 }
 
 function saveDatabase() {
   if (!db) return
   const data = db.export()
+  // export() 换连接 → PRAGMA 已归零，必须紧跟重设（顺序不能挪到写文件之后以外的地方）
+  applyPragmas(db)
   const dir = path.dirname(dbPath)
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true })
   fs.writeFileSync(dbPath, Buffer.from(data))
@@ -156,6 +171,11 @@ function setChineseMenu() {
   Menu.setApplicationMenu(menu)
 }
 
+// BF-01 (P0): 渲染进程入口的唯一事实源。
+// 真正的构建产物是 <repo>/dist/index.html；历史上的 dist/build/h5/index.html 是上一代
+// uni-app 的遗留路径，从来没有被 vite 生成过 → loadFile 会直接抛 ERR_FILE_NOT_FOUND。
+const INDEX_HTML = path.join(__dirname, '..', 'dist', 'index.html')
+
 // ---- Window ----
 
 async function createWindow() {
@@ -186,10 +206,13 @@ async function createWindow() {
       await win.loadURL(`http://localhost:${devPort}`)
       win.webContents.openDevTools()
     } catch {
-      await win.loadFile(path.join(__dirname, '../dist/build/h5/index.html'))
+      await win.loadFile(INDEX_HTML)
     }
   } else {
-    await win.loadFile(path.join(__dirname, '../dist/build/h5/index.html'))
+    if (!fs.existsSync(INDEX_HTML)) {
+      console.error(`[FinBook] 找不到渲染进程入口: ${INDEX_HTML}\n先执行 npx vite build 生成 dist/index.html`)
+    }
+    await win.loadFile(INDEX_HTML)
   }
 }
 

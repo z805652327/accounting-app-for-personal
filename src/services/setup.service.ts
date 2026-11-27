@@ -1,18 +1,28 @@
 import type { IDatabase } from '@/database'
 import { AccountRepository } from '@/repositories/account-repo'
-import { SubjectRepository } from '@/repositories/subject-repo'
 import { SubjectResolver } from './subject-resolver'
+import { localDateString } from '@/utils/format'
 
-export interface SetupInput {
-  accounts: { name: string; accountType: string; subjectId: number; balance: number; bankName?: string; cardLastFour?: string }[]
-  liabilities: { name: string; accountType: string; subjectId: number; balance: number; bankName?: string; cardLastFour?: string }[]
+export interface SetupAccountInput {
+  name: string
+  accountType: string
+  subjectId: number
+  balance: number
+  bankName?: string
+  cardLastFour?: string
 }
 
+export interface SetupInput {
+  accounts: SetupAccountInput[]
+  liabilities: SetupAccountInput[]
+}
+
+const round2 = (n: number) => Math.round((n || 0) * 100) / 100
+
 /**
- * First-time setup: creates accounts/liabilities and generates
- * the opening balance journal entry.
+ * 首次资产初始化：创建资产/负债账户 + 生成期初余额分录。
  *
- * Dr/Cr each account → Cr/Dr 期初净资产(301) for the balancing amount.
+ * 每张账户卡 → 借/贷账户科目，对冲到期初净资产(30100)。
  */
 export class SetupService {
   private resolve: SubjectResolver
@@ -21,109 +31,172 @@ export class SetupService {
     this.resolve = new SubjectResolver(db)
   }
 
+  /**
+   * 是否已完成首次初始化。
+   *
+   * 审查 A/P2-3：判定不能只靠「30100 有没有分录」——「资产 = 负债」（净资产 0）时
+   * 没有权益分录，旧实现会永远返回 false、每次启动都弹向导。
+   * 现在以 `app_settings.setup_completed` 为准，同时兼容老库（已有 30100 分录 / 已有账户）。
+   */
   async isSetupComplete(): Promise<boolean> {
+    const flag = await this.db.queryOne<{ value: string }>(
+      "SELECT value FROM app_settings WHERE key = 'setup_completed'"
+    )
+    if (flag && String(flag.value) === '1') return true
+
+    // 老库兼容 1：已经写过期初权益
     const equityId = await this.resolve.id('30100')
-    const result = await this.db.queryOne<{cnt: number}>(
-      "SELECT COUNT(*) as cnt FROM journal_entries WHERE subject_id = ?",
+    const equity = await this.db.queryOne<{ cnt: number }>(
+      'SELECT COUNT(*) as cnt FROM journal_entries WHERE subject_id = ?',
       [equityId]
     )
-    return (result?.cnt ?? 0) > 0
+    if ((equity?.cnt ?? 0) > 0) return true
+
+    // 老库兼容 2：已经有账户（净资产 0 的老数据不会写 30100 分录）
+    const accounts = await this.db.queryOne<{ cnt: number }>(
+      'SELECT COUNT(*) as cnt FROM accounts'
+    )
+    return (accounts?.cnt ?? 0) > 0
   }
 
+  /**
+   * DP-11: 先全量校验再动数据库（名称非空、余额是有限数、科目存在）。
+   * DP-10: 期初日期用本地日期工具，不再 `setDate(0)` + `toISOString()`（负时区会差一天）。
+   */
   async execute(input: SetupInput): Promise<void> {
+    const { assets, liabilities } = await this.validate(input)
+    if (assets.length === 0 && liabilities.length === 0) {
+      throw new Error('请至少填写一个资产或负债账户')
+    }
+
     await this.resolve.preload()
     const accountRepo = new AccountRepository(this.db)
-
-    // Use last day of previous month so balances appear as 期初 in reports
-    const now = new Date()
-    now.setDate(0)
-    const txDate = now.toISOString().slice(0, 10)
-
     const equitySubjectId = await this.resolve.id('30100')
+
+    // 上个月最后一天（本地时区）：期初余额要落在报表的「期初」
+    const now = new Date()
+    const txDate = localDateString(new Date(now.getFullYear(), now.getMonth(), 0))
 
     await this.db.transaction(async () => {
       let totalAssets = 0
       let totalLiabilities = 0
 
-      // Create asset accounts
-      for (const acc of input.accounts) {
-        const subjectCode = await accountRepo.getNextSubjectCode(acc.subjectId)
-        const accountId = await accountRepo.create({
-          name: acc.name,
-          subjectCode,
-          accountType: acc.accountType as any,
-          subjectId: acc.subjectId,
-          bankName: acc.bankName,
-          cardLastFour: acc.cardLastFour,
-        })
+      for (const acc of assets) {
+        const accountId = await this.createAccount(accountRepo, acc)
 
-        // Dr: asset account (increase)
+        // 审查 A/P2-4：期初不是现金流。用 'transfer'（与「年末结账」同一约定）——
+        // 现金流分类器对 transfer 返回 null，期初余额只会落在 openingCash，
+        // 不会被算成「经营活动流入」。
         const txId = await this.db.insert(
           `INSERT INTO transactions (tx_type, tx_date, amount, subject_id, account_id, note)
-           VALUES ('income', ?, ?, ?, ?, '期初余额')`,
+           VALUES ('transfer', ?, ?, ?, ?, '期初余额')`,
           [txDate, acc.balance, acc.subjectId, accountId]
         )
-
         await this.db.insert(
           `INSERT INTO journal_entries (transaction_id, account_id, subject_id, direction, amount, entry_date)
            VALUES (?, ?, ?, 'debit', ?, ?)`,
           [txId, accountId, acc.subjectId, acc.balance, txDate]
         )
-
         totalAssets += acc.balance
       }
 
-      // Create liability accounts
-      for (const acc of input.liabilities) {
-        const subjectCode = await accountRepo.getNextSubjectCode(acc.subjectId)
-        const accountId = await accountRepo.create({
-          name: acc.name,
-          subjectCode,
-          accountType: acc.accountType as any,
-          subjectId: acc.subjectId,
-          bankName: acc.bankName,
-          cardLastFour: acc.cardLastFour,
-        })
+      for (const acc of liabilities) {
+        const accountId = await this.createAccount(accountRepo, acc)
 
-        // Cr: liability account (increase)
         const txId = await this.db.insert(
           `INSERT INTO transactions (tx_type, tx_date, amount, subject_id, account_id, note)
-           VALUES ('expense', ?, ?, ?, ?, '期初余额')`,
+           VALUES ('transfer', ?, ?, ?, ?, '期初余额')`,
           [txDate, acc.balance, acc.subjectId, accountId]
         )
-
         await this.db.insert(
           `INSERT INTO journal_entries (transaction_id, account_id, subject_id, direction, amount, entry_date)
            VALUES (?, ?, ?, 'credit', ?, ?)`,
           [txId, accountId, acc.subjectId, acc.balance, txDate]
         )
-
         totalLiabilities += acc.balance
       }
 
-      // Net equity = assets - liabilities
-      const netEquity = totalAssets - totalLiabilities
-
-      // Generate balancing entry to 期初净资产
-      const eqTxId = await this.db.insert(
-        `INSERT INTO transactions (tx_type, tx_date, amount, subject_id, note)
-         VALUES ('income', ?, ?, ?, '期初净资产（自动计算）')`,
-        [txDate, Math.abs(netEquity), equitySubjectId]
-      )
-
-      if (netEquity >= 0) {
-        await this.db.insert(
-          `INSERT INTO journal_entries (transaction_id, subject_id, direction, amount, entry_date)
-           VALUES (?, ?, 'credit', ?, ?)`,
-          [eqTxId, equitySubjectId, netEquity, txDate]
+      const netEquity = round2(totalAssets - totalLiabilities)
+      if (netEquity !== 0) {   // 净资产为 0 时没有期初权益分录
+        const eqTxId = await this.db.insert(
+          `INSERT INTO transactions (tx_type, tx_date, amount, subject_id, note)
+           VALUES ('transfer', ?, ?, ?, '期初净资产（自动计算）')`,
+          [txDate, Math.abs(netEquity), equitySubjectId]
         )
-      } else {
+
         await this.db.insert(
           `INSERT INTO journal_entries (transaction_id, subject_id, direction, amount, entry_date)
-           VALUES (?, ?, 'debit', ?, ?)`,
-          [eqTxId, equitySubjectId, -netEquity, txDate]
+           VALUES (?, ?, ?, ?, ?)`,
+          [eqTxId, equitySubjectId, netEquity > 0 ? 'credit' : 'debit',
+           Math.abs(netEquity), txDate]
         )
       }
+
+      // 审查 A/P2-3：完成标志落 app_settings（不依赖分录存在性），
+      // 与上面的写入同事务，失败一起回滚。
+      await this.db.execute(
+        "INSERT INTO app_settings (key, value) VALUES ('setup_completed', '1') " +
+        'ON CONFLICT(key) DO UPDATE SET value = excluded.value'
+      )
+    })
+  }
+
+  // ── 内部工具 ────────────────────────────────────────────────
+
+  /** 校验 + 跳过完全空白的行；返回可直接入库的数据 */
+  private async validate(input: SetupInput): Promise<{ assets: SetupAccountInput[]; liabilities: SetupAccountInput[] }> {
+    const clean = (rows: SetupAccountInput[] | undefined, label: string): SetupAccountInput[] => {
+      const out: SetupAccountInput[] = []
+      ;(rows ?? []).forEach((row, idx) => {
+        const name = (row?.name ?? '').trim()
+        const rawBalance = Number(row?.balance)
+        const balance = Number.isFinite(rawBalance) ? round2(rawBalance) : NaN
+        const blank = name === '' && !Number.isFinite(balance)
+        const untouched = name === '' && balance === 0
+        if (blank || untouched) return   // 页面默认的空行：直接忽略
+
+        if (!name) throw new Error(`${label}第 ${idx + 1} 行：账户名称不能为空`)
+        if (!Number.isFinite(balance)) {
+          throw new Error(`${label}「${name}」：余额必须是有效数字`)
+        }
+        const subjectId = Number(row?.subjectId)
+        if (!Number.isInteger(subjectId) || subjectId <= 0) {
+          throw new Error(`${label}「${name}」：请选择所属科目`)
+        }
+        out.push({ ...row, name, balance, subjectId })
+      })
+      return out
+    }
+
+    const assets = clean(input?.accounts, '资产账户')
+    const liabilities = clean(input?.liabilities, '负债账户')
+
+    // 科目必须真实存在，否则会撞 accounts.subject_id 的外键
+    const ids = [...new Set([...assets, ...liabilities].map(r => r.subjectId))]
+    if (ids.length > 0) {
+      const placeholders = ids.map(() => '?').join(',')
+      const found = await this.db.query<{ id: number }>(
+        `SELECT id FROM accounting_subjects WHERE id IN (${placeholders})`, ids
+      )
+      const foundIds = new Set(found.map(f => f.id))
+      const missing = ids.filter(id => !foundIds.has(id))
+      if (missing.length > 0) {
+        throw new Error(`科目不存在：${missing.join(', ')}`)
+      }
+    }
+
+    return { assets, liabilities }
+  }
+
+  private async createAccount(accountRepo: AccountRepository, row: SetupAccountInput): Promise<number> {
+    const subjectCode = await accountRepo.getNextSubjectCode(row.subjectId)
+    return accountRepo.create({
+      name: row.name,
+      subjectCode,
+      accountType: row.accountType as any,
+      subjectId: row.subjectId,
+      bankName: row.bankName,
+      cardLastFour: row.cardLastFour,
     })
   }
 }

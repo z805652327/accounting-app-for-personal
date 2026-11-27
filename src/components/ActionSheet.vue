@@ -25,26 +25,18 @@
 
 <script setup lang="ts">
 import { computed } from 'vue'
-import { actionSheetState } from '@/stores/dialogs'
+import { actionSheetState, selectActionSheetItem, dismissActionSheet } from '@/stores/dialogs'
 
 const visible = computed(() => actionSheetState.visible)
 const title = computed(() => actionSheetState.title)
 const items = computed(() => actionSheetState.items)
 
 function select(idx: number) {
-  actionSheetState.visible = false
-  if (actionSheetState.resolve) {
-    actionSheetState.resolve(idx)
-    actionSheetState.resolve = null
-  }
+  selectActionSheetItem(idx)
 }
 
 function dismiss() {
-  actionSheetState.visible = false
-  if (actionSheetState.resolve) {
-    actionSheetState.resolve(-1)
-    actionSheetState.resolve = null
-  }
+  dismissActionSheet()
 }
 </script>
 

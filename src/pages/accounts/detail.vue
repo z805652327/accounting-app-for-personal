@@ -146,6 +146,11 @@ function confirmDelete() {
 }
 
 async function doDelete(transferToId?: number) {
+  if (!account.value) {
+    uni.showToast({ title: '账户不存在或已删除', icon: 'none' })
+    showTransferPicker.value = false
+    return
+  }
   try {
     uni.showLoading({ title: '处理中...' })
     await accountStore.deleteAccount(account.value.id, transferToId)
@@ -159,11 +164,23 @@ async function doDelete(transferToId?: number) {
 }
 
 onLoad(async (opt) => {
-  if (opt?.id) {
-    account.value = accountStore.getById(Number(opt.id))
+  const id = Number(opt?.id)
+  if (!id) return
+  try {
+    // UI-13: 必须先 load()，否则 accounts 为空时 getById 返回 undefined → 页面空白
+    await accountStore.load()
+    account.value = accountStore.getById(id) ?? null
+    if (!account.value) {
+      uni.showToast({ title: '账户不存在或已删除', icon: 'none' })
+      setTimeout(() => uni.navigateBack(), 800)
+      return
+    }
     const db = await getDatabase()
     const repo = new TransactionRepository(db)
-    transactions.value = await repo.findDetails({ accountId: Number(opt.id), limit: 50 })
+    transactions.value = await repo.findDetails({ accountId: id, limit: 50 })
+  } catch (e: any) {
+    console.error('Account detail load error:', e)
+    uni.showToast({ title: '加载失败: ' + (e?.message || '未知错误'), icon: 'none' })
   }
 })
 </script>

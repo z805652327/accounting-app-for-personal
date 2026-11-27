@@ -71,7 +71,7 @@ describe('TransactionRepo — recordEditHistory & getEntriesByDateRange', () => 
       note: { old: null, new: '修改了金额' },
     })
 
-    const rows = await db.query(
+    const rows = await db.query<any>(
       'SELECT * FROM edit_history WHERE transaction_id = ?', [txId]
     )
     expect(rows.length).toBe(1)
@@ -171,7 +171,7 @@ describe('JournalEntryBuilder — update (edit transaction)', () => {
     expect(tx!.amount).toBe(200)
 
     // Verify edit history was recorded
-    const history = await db.query(
+    const history = await db.query<any>(
       'SELECT * FROM edit_history WHERE transaction_id = ?', [transactionId]
     )
     expect(history.length).toBe(1)
@@ -195,7 +195,7 @@ describe('JournalEntryBuilder — update (edit transaction)', () => {
       subjectId: expenseId, accountId: accId,
     })
 
-    const newEntries = await db.query(
+    const newEntries = await db.query<any>(
       'SELECT * FROM journal_entries WHERE transaction_id = ?', [transactionId]
     )
     expect(newEntries.length).toBe(2)
@@ -290,8 +290,9 @@ describe('DepreciationService — update edge cases', () => {
 })
 
 // ============================================================
-// 5. AmortizationService.executePending — fallback to 50101
+// 5. AmortizationService.executePending — 默认费用科目 fallback
 // ============================================================
+
 describe('AmortizationService — fallback edge case', () => {
   let db: TestDatabase
   let svc: AmortizationService
@@ -307,19 +308,30 @@ describe('AmortizationService — fallback edge case', () => {
 
   afterEach(async () => await db.close())
 
-  it('should fallback to 50101 when L3 subject type is not expense', async () => {
-    // Create an amortization schedule referencing a non-expense L3 subject
+  /**
+   * v2 语义：`amortization_schedules.l3_subject_id` 的外键指向 `accounts(id)`，
+   * 所以这里必须传**账户 id**，而不是 `accounting_subjects.id`。
+   * 旧用例拿 40101 的科目 id 当 l3 传进去 —— 前提本身就是 bug（DP-06）。
+   */
+  it("should fall back to the default expense subject when the linked account's subject is not an expense", async () => {
     const dummyTxId = await db.insert(
       "INSERT INTO transactions (tx_type, tx_date, amount, subject_id) VALUES ('expense', '2026-01-01', 1, ?)",
       [await resolve.id('50101')]
     )
 
-    // Use an income subject as L3 — this triggers the fallback
-    const nonExpenseSubjectId = await resolve.id('40101') // 工资薪金 (income)
+    // 建一个真实账户，但它的科目是 income(40101) —— 不是费用科目
+    const repo = new AccountRepository(db)
+    const nonExpenseSubjectId = await resolve.id('40101')
+    const accountId = await repo.create({
+      name: '非费用归集账户',
+      subjectCode: '10201977',
+      accountType: 'checking',
+      subjectId: nonExpenseSubjectId,
+    })
 
     const scheduleId = await svc.create({
       transactionId: dummyTxId,
-      l3SubjectId: nonExpenseSubjectId,
+      l3SubjectId: accountId,           // 合法的 accounts.id
       totalAmount: 2000, periods: 1,
       amountPerPeriod: 2000, startDate: '2026-05-01',
     })
@@ -330,11 +342,27 @@ describe('AmortizationService — fallback edge case', () => {
       dueDate: '2026-05-15', isDone: false, createdAt: '2026-05-15',
     })
 
-    // Should still create journal entries (using fallback 50101)
-    const entries = await db.query(
+    const entries = await db.query<any>(
       'SELECT * FROM journal_entries WHERE entry_date = ?', ['2026-05-15']
     )
+    // fallback 分支仍然要写出成对分录
     expect(entries.length).toBe(2)
+    expect(entries.map(e => e.direction).sort()).toEqual(['credit', 'debit'])
+
+    const entries2 = entries
+    const debit = entries2.find(e => e.direction === 'debit')!
+    const credit = entries2.find(e => e.direction === 'credit')!
+
+    // DP-06 契约：默认摊销费用科目是 50702；50101 只在 50702 不存在时才用
+    expect(debit.subjectId).toBe(await resolve.id('50702'))
+    expect(debit.subjectId).not.toBe(await resolve.id('50101'))
+    expect(credit.subjectId).toBe(await resolve.id('14100'))
+
+    // 归集账户（账户 id）两边都带，金额相等
+    expect(debit.l3SubjectId).toBe(accountId)
+    expect(credit.l3SubjectId).toBe(accountId)
+    expect(debit.amount).toBe(2000)
+    expect(debit.amount).toBe(credit.amount)
   })
 })
 

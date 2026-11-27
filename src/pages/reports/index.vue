@@ -14,7 +14,7 @@
           <span class="rpt-name">{{ rpt.name }}</span>
           <span class="rpt-desc">{{ rpt.desc }}</span>
         </div>
-        <span name="arrow-right"></span>
+        <span class="arrow-icon">›</span>
       </div>
     </div>
 
@@ -24,7 +24,7 @@
         <div class="rpt-info">
           <span class="rpt-name">{{ rpt.name }}</span>
         </div>
-        <span name="arrow-right"></span>
+        <span class="arrow-icon">›</span>
       </div>
     </div>
   </div>
@@ -85,4 +85,8 @@ function nav(rpt: any) {
 .rpt-name { font-size: 14px; font-weight: 600; color: #1C1915; }
 .rpt-desc { font-size: 11px; color: #9E9790; margin-top: 2px; }
 .rpt-card .stub-icon { color: #9E9790; }
+.arrow-icon {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 16px; height: 16px; color: #9E9790; font-size: 14px; line-height: 1;
+}
 </style>

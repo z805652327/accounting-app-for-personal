@@ -1,0 +1,4 @@
+# BF-08: 主进程源码映射不得进入仓库 / 发布物（曾包含 sql.js 全量源码，121KB）。
+# 主进程若改为打包产物，务必 esbuild/rollup 配 sourcemap: false。
+*.map
+

@@ -1,3 +1,9 @@
+// ⚠️ 已废弃（LEGACY / DEPRECATED）—— 勿执行。
+// 本脚本会把设计预览页写死到 `d:/accounting app/dist/index.html`，直接覆盖 `npx vite build` 的真产物，
+// 覆盖后页面里没有任何 `./assets/` 引用 → Electron file:// 下白屏、Capacitor 下白屏。
+// 需要看设计预览请用仓库根的 `design-preview.html`（本脚本的输出就是它）。
+// 保留原因：仅追溯设计稿生成逻辑。包内 scripts 无任何引用（test / test:watch / typecheck），
+// 唯一残留引用是 `.claude/settings.json` 的 Bash 允许列表条目（hack 权限白名单，不会自动执行）。
 const fs = require('fs');
 
 const dp = fs.readFileSync('design-preview.html', 'utf8');

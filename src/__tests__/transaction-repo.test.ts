@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import { TestDatabase } from './setup'
-import { TransactionRepository } from '@/repositories/transaction-repo'
+import { TransactionRepository, localDateStr, daysAgoStr } from '@/repositories/transaction-repo'
 import { SubjectRepository } from '@/repositories/subject-repo'
 import { AccountRepository } from '@/repositories/account-repo'
 import { SubjectResolver } from '@/services/subject-resolver'
@@ -9,11 +9,15 @@ describe('TransactionRepository — archive lock & soft delete', () => {
   let db: TestDatabase
   let repo: TransactionRepository
   let createdTxId: number
+  // RP-08: 不再写死 '2026-05-15' 这类绝对日期（会随真实时间腐烂），
+  // 一律相对「今天」生成，测试在任何一天跑都成立。
+  let today: string
 
   beforeEach(async () => {
     db = new TestDatabase()
     await db.init()
     repo = new TransactionRepository(db)
+    today = localDateStr()
 
     // Create a test account first
     const accountRepo = new AccountRepository(db)
@@ -32,7 +36,7 @@ describe('TransactionRepository — archive lock & soft delete', () => {
     const expenseSubject = await resolve.id('50101')
     createdTxId = await repo.create({
       txType: 'expense',
-      txDate: '2026-05-15',
+      txDate: today,
       amount: 100,
       subjectId: expenseSubject,
       note: '测试交易',
@@ -116,6 +120,20 @@ describe('TransactionRepository — archive lock & soft delete', () => {
       expect(deleted.find(d => d.id === createdTxId)).toBeDefined()
     })
 
+    it('should stamp deleted_at with today (local YYYY-MM-DD) on soft delete', async () => {
+      await repo.softDelete(createdTxId)
+      const tx = await repo.findById(createdTxId)
+      expect(tx?.deletedAt).toBe(localDateStr())
+      expect((tx?.deletedAt as string)).toHaveLength(10)
+    })
+
+    it('should clear deleted_at when restoring', async () => {
+      await repo.softDelete(createdTxId)
+      await repo.restore(createdTxId)
+      const tx = await repo.findById(createdTxId)
+      expect(tx?.deletedAt ?? null).toBeNull()
+    })
+
     it('should throw when restoring a non-deleted transaction', async () => {
       await expect(
         repo.restore(createdTxId)
@@ -132,13 +150,22 @@ describe('TransactionRepository — archive lock & soft delete', () => {
       expect(tx).toBeNull()
     })
 
+    it('should refuse to hard-delete an active (not soft-deleted) transaction', async () => {
+      await expect(repo.permanentDelete(createdTxId)).rejects.toThrow('活跃交易不能永久删除')
+      const tx = await repo.findById(createdTxId)
+      expect(tx).not.toBeNull()
+      expect(tx?.isDeleted).toBe(0)
+    })
+
     it('should cascade delete journal entries', async () => {
       // Insert mock journal entries
       await db.execute(
         `INSERT INTO journal_entries (transaction_id, subject_id, direction, amount, entry_date)
-         VALUES (?, 1, 'debit', 100, '2026-05-15')`,
-        [createdTxId]
+         VALUES (?, 1, 'debit', 100, ?)`,
+        [createdTxId, today]
       )
+      // RP-02: 活跃交易不许硬删，先软删除再物理删除
+      await repo.softDelete(createdTxId)
       await repo.permanentDelete(createdTxId)
 
       const entries = await db.query(
@@ -147,19 +174,58 @@ describe('TransactionRepository — archive lock & soft delete', () => {
       )
       expect(entries.length).toBe(0)
     })
+
+    it('should cascade delete all child rows atomically', async () => {
+      await db.execute(
+        `INSERT INTO edit_history (transaction_id, change_reason, changes) VALUES (?, 'test', '{}')`,
+        [createdTxId]
+      )
+      await db.execute(
+        `INSERT INTO split_transactions (transaction_id, subject_id, amount) VALUES (?, 1, 100)`,
+        [createdTxId]
+      )
+      await db.execute(
+        `INSERT INTO amortization_schedules (transaction_id, l3_subject_id, total_amount, periods, amount_per_period, remaining_periods, start_date)
+         VALUES (?, 1, 1200, 12, 100, 12, ?)`,
+        [createdTxId, today]
+      )
+      const scheduleId = (await db.queryOne<{id: number}>(
+        'SELECT last_insert_rowid() as id'))!.id
+      await db.execute(
+        `INSERT INTO pending_items (item_type, reference_id, description, amount, due_date)
+         VALUES ('amortization', ?, '测试摊销', 100, ?)`,
+        [scheduleId, today]
+      )
+
+      await repo.softDelete(createdTxId)
+      await repo.permanentDelete(createdTxId)
+
+      for (const table of ['journal_entries', 'edit_history', 'split_transactions', 'amortization_schedules']) {
+        const left = await db.query(`SELECT id FROM ${table} WHERE transaction_id = ?`, [createdTxId])
+        expect(left.length, `${table} should be empty`).toBe(0)
+      }
+      const pendingLeft = await db.query(
+        `SELECT id FROM pending_items WHERE item_type = 'amortization' AND reference_id = ?`,
+        [scheduleId]
+      )
+      expect(pendingLeft.length).toBe(0)
+      expect(await repo.findById(createdTxId)).toBeNull()
+    })
   })
 
   // === Purge expired tests ===
   describe('purge expired', () => {
     it('should purge transactions deleted more than 30 days ago', async () => {
-      // Create an old transaction
+      // Create an old transaction and pretend it was deleted 40 days ago
       const oldTxId = await repo.create({
         txType: 'expense',
-        txDate: '2025-01-01',
+        txDate: daysAgoStr(40),
         amount: 50,
         subjectId: 1,
       })
       await repo.softDelete(oldTxId)
+      // RP-01: 30 天窗口按 deleted_at 判定 —— 显式把删除时间回拨到 40 天前
+      await db.execute('UPDATE transactions SET deleted_at = ? WHERE id = ?', [daysAgoStr(40), oldTxId])
 
       const purged = await repo.purgeExpired()
       expect(purged).toBe(1)
@@ -167,11 +233,27 @@ describe('TransactionRepository — archive lock & soft delete', () => {
     })
 
     it('should keep transactions deleted less than 30 days ago', async () => {
-      await repo.softDelete(createdTxId) // txDate is 2026-05-15
+      await repo.softDelete(createdTxId) // deleted_at = today
 
       const purged = await repo.purgeExpired()
       expect(purged).toBe(0)
       expect(await repo.findById(createdTxId)).not.toBeNull()
+    })
+
+    it('should judge the 30-day window by deleted_at, not by tx_date', async () => {
+      // 一年前的交易，但刚刚才删 → 仍在回收站，不能被清掉
+      const oldTxId = await repo.create({
+        txType: 'expense',
+        txDate: daysAgoStr(365),
+        amount: 10,
+        subjectId: 1,
+      })
+      await repo.softDelete(oldTxId)
+
+      expect(await repo.purgeExpired()).toBe(0)
+      expect(await repo.findById(oldTxId)).not.toBeNull()
+      const stillListed = await repo.findDeleted()
+      expect(stillListed.find(d => d.id === oldTxId)).toBeDefined()
     })
   })
 

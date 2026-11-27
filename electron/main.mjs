@@ -1,3 +1,19 @@
+/**
+ * ⚠️ 死代码（DEAD CODE）—— 不要使用，也不要把这里的实现当作参考复制出去。
+ *
+ * 引用检查（2026-11-28，grep 全仓库，排除 node_modules/dist/release）：
+ *   $ grep -rn "main\.mjs"  → 只命中 docs/BUGS-REPORT-WP-G.md 与本文件自身
+ *   $ grep -rn "electron/main" → 只命中 electron/test-sub.mjs，而那里是
+ *     `await import('electron/main')`（探测 electron npm 包的子路径），不是本文件
+ *   $ electron/launcher.cjs  → spawn(build/electron-main.cjs)
+ *   $ package.json "main"    → "build/electron-main.cjs"
+ * 结论：没有任何入口加载本文件。真正的主进程是 build/electron-main.cjs。
+ *
+ * 保留原因：只做追溯用。已知缺陷（修复请改 build/electron-main.cjs）：
+ *   1) db-query 不做 snake_case→camelCase 映射，前端拿到的是蛇形字段；
+ *   2) db-insert 用 db.run 后取 last_insert_rowid()，并发插入可能取错 id；
+ *   3) saveDatabase() 里 db.export() 之后不重设 PRAGMA → foreign_keys 会被关闭。
+ */
 import { app, BrowserWindow, ipcMain, dialog } from 'electron'
 import * as path from 'path'
 import * as fs from 'fs'

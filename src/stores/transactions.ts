@@ -36,10 +36,15 @@ export const useTransactionStore = defineStore('transactions', () => {
     return result
   }
 
+  /**
+   * 编辑交易。返回 builder 的 warnings —— 编辑投资买入时若历史批次无法唯一归属，
+   * builder 会保留全部旧行并给出告警（同时在 edit_history 落 side_effect_unresolved）。
+   * 调用方必须把它透出给用户，否则不确定性只留在日志里。
+   */
   async function updateTx(id: number, input: Parameters<JournalEntryBuilder['process']>[0] & { tagIds?: number[] }) {
     const db = await getDatabase()
     const builder = new JournalEntryBuilder(db)
-    await builder.update(id, input)
+    const { warnings } = await builder.update(id, input)
     // Update tags: delete old, insert new
     if (input.tagIds) {
       await db.execute('DELETE FROM transaction_tags WHERE transaction_id = ?', [id])
@@ -51,6 +56,7 @@ export const useTransactionStore = defineStore('transactions', () => {
       }
     }
     await loadRecent()
+    return warnings
   }
 
   async function search(filters: {

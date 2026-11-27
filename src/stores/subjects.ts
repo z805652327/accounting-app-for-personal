@@ -71,11 +71,13 @@ export const useSubjectStore = defineStore('subjects', () => {
       const db = await getDatabase()
       const repo = new SubjectRepository(db)
       subjects.value = await repo.findAll()
-      const accRows = await db.query<{ id: number; name: string; subject_code: string; subject_id: number }>(
+      // UI-12: 四个数据库实现都会把行映射成 camelCase（sqlite-*.ts 的 mapRow），
+      // 用 snake_case 读永远 undefined → 科目树的「账户/三级编码」节点不显示。
+      const accRows = await db.query<{ id: number; name: string; subjectCode: string; subjectId: number }>(
         'SELECT id, name, subject_code, subject_id FROM accounts WHERE is_active = 1 ORDER BY subject_code'
       )
       accounts.value = accRows.map(r => ({
-        id: r.id, name: r.name, subjectCode: r.subject_code, subjectId: r.subject_id,
+        id: r.id, name: r.name, subjectCode: r.subjectCode, subjectId: r.subjectId,
       }))
     } finally {
       loading.value = false
@@ -102,5 +104,5 @@ export const useSubjectStore = defineStore('subjects', () => {
     return subjects.value.filter(s => s.level === 1)
   }
 
-  return { subjects, loading, tree, load, loadWithAccounts, getById, getByCode, getChildren, getL2Subjects, getL1Subjects }
+  return { subjects, loading, accounts, tree, load, loadWithAccounts, getById, getByCode, getChildren, getL2Subjects, getL1Subjects }
 })

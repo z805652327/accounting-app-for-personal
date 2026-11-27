@@ -60,7 +60,7 @@
               <span v-if="item.overPct > 100">超 ¥{{ (item.actual - item.threshold).toFixed(0) }}</span>
             </span>
           </div>
-          <span name="close" color="#C44536" size="14px" @click="delThreshold(item.id)"></span>
+          <span class="del-btn" role="button" aria-label="删除预警线" @click.stop="delThreshold(item.id)">✕</span>
         </div>
         <div v-if="thresholds.length === 0" class="empty">暂无科目预警线</div>
 
@@ -343,6 +343,24 @@ onShow(() => load())
 .th-bar-inner.th-warn { background: #FF9500; }
 .th-bar-inner.th-over { background: #C44536; }
 .th-amount { font-size: 11px; color: #9E9790; }
+
+/* 可点击删除热区（替代不存在的 uni-icons） */
+.del-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
+  border-radius: 6px;
+  color: #C44536;
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+  user-select: none;
+
+  &:active { background: #FDF4F2; }
+}
 
 .empty { text-align: center; color: #9E9790; padding: 15px; font-size: 13px; }
 .add-row { display: flex; gap: 6px; align-items: center; margin-top: 8px; }

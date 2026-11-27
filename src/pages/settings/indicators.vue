@@ -13,7 +13,7 @@
     <div v-for="ind in indicators" :key="ind.id" class="card">
       <div class="card-hd">
         <span class="card-name">{{ ind.name }}</span>
-        <span name="close" color="#C44536" size="14px" @click="doDelete(ind.id)" />
+        <span class="del-btn" role="button" aria-label="删除指标" @click.stop="doDelete(ind.id)">✕</span>
       </div>
       <span class="card-formula">{{ ind.formula }}</span>
       <span class="card-dp">小数位: {{ ind.decimalPlaces }}</span>
@@ -210,6 +210,23 @@ onShow(() => { subjectStore.load(); load(); doRefresh() })
 .card-name { font-size: 14px; font-weight: bold; }
 .card-formula { font-size: 12px; color: #6B6560; font-family: monospace; }
 .card-dp { font-size: 11px; color: #9E9790; margin-top: 2px; }
+/* 可点击删除热区（替代不存在的 uni-icons） */
+.del-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
+  border-radius: 6px;
+  color: #C44536;
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+  user-select: none;
+
+  &:active { background: #FDF4F2; }
+}
 .empty { text-align: center; color: #9E9790; padding: 30px; }
 .fab { margin-top: 10px; width: 100%; }
 .btn-row { margin-top: 10px; }

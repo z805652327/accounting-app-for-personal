@@ -177,7 +177,7 @@ describe('RecurringService', () => {
       })
 
       // Verify transaction was created
-      const txs = await db.query(
+      const txs = await db.query<any>(
         "SELECT * FROM transactions WHERE note LIKE '%执行测试%'"
       )
       expect(txs.length).toBe(1)

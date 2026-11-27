@@ -38,6 +38,10 @@ export class SubjectRepository {
     return this.findAll()
   }
 
+  /**
+   * RP-07: code 有 UNIQUE 约束，取号与插入之间存在并发窗口。
+   * 撞 UNIQUE 时重新取号重试（最多 5 次）；其他错误原样抛出。
+   */
   async createL3(data: {
     code: string
     name: string
@@ -49,13 +53,31 @@ export class SubjectRepository {
     const maxSort = await this.db.queryOne<{max: number}>(
       'SELECT MAX(sort_order) as max FROM accounting_subjects WHERE parent_id = ?', [data.parentId]
     )
-    return this.db.insert(
-      `INSERT INTO accounting_subjects (code, name, level, parent_id, subject_type, expense_type, cash_flow_category, is_system, sort_order)
-       VALUES (?, ?, 3, ?, ?, ?, ?, 0, ?)`,
-      [data.code, data.name, data.parentId, data.subjectType,
-       data.expenseType ?? null, data.cashFlowCategory ?? null,
-       (maxSort?.max ?? 0) + 1]
-    )
+    const sortOrder = (maxSort?.max ?? 0) + 1
+    const parent = await this.findById(data.parentId)
+    const parentCode = parent?.code ?? null
+
+    const MAX_ATTEMPTS = 5
+    let code = data.code
+    let lastError: unknown
+
+    for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+      try {
+        return await this.db.insert(
+          `INSERT INTO accounting_subjects (code, name, level, parent_id, subject_type, expense_type, cash_flow_category, is_system, sort_order)
+           VALUES (?, ?, 3, ?, ?, ?, ?, 0, ?)`,
+          [code, data.name, data.parentId, data.subjectType,
+           data.expenseType ?? null, data.cashFlowCategory ?? null,
+           sortOrder]
+        )
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        if (!/UNIQUE constraint failed|unique constraint/i.test(msg) || !parentCode) throw err
+        lastError = err
+        code = await this.getNextL3Code(parentCode)
+      }
+    }
+    throw lastError instanceof Error ? lastError : new Error('科目编码分配失败：连续冲突')
   }
 
   async toggleActive(id: number, isActive: boolean): Promise<void> {

@@ -9,12 +9,12 @@
     <div class="section-label">功能</div>
     <div v-for="item in settings" :key="item.path" class="s-item" @click="nav(item)">
       <span>{{ item.name }}</span>
-      <span name="arrow-right"></span>
+      <span class="arrow-icon">›</span>
     </div>
     <div class="section-label">系统</div>
     <div v-for="item in sysSettings" :key="item.path" class="s-item" @click="nav(item)">
       <span>{{ item.name }}</span>
-      <span name="arrow-right"></span>
+      <span class="arrow-icon">›</span>
     </div>
 
     <div class="section-label">数据管理</div>
@@ -36,6 +36,8 @@
 import {  onShow  } from '@/uni-shim'
 import { getDatabase } from '@/database/factory'
 import { SetupService } from '@/services/setup.service'
+import { RESET_CONFIRM_WORD, isResetConfirmed } from './reset-confirm'
+import { resetAllData } from './factory-reset'
 import { ref } from 'vue'
 
 const showSetup = ref(false)
@@ -105,39 +107,32 @@ async function resetApp() {
   })
   if (!res2.confirm) return
 
-  // Third confirmation — type the word
+  // Third confirmation — type the word (UI-02 同族：必须真的可输入并校验内容)
   const res3 = await uni.showModal({
     title: '最终确认',
-    content: '请输入"确认清空"以执行此操作',
+    content: `请输入「${RESET_CONFIRM_WORD}」以执行此操作`,
     confirmText: '确认清空',
     cancelText: '取消',
+    editable: true,
+    placeholderText: `请输入「${RESET_CONFIRM_WORD}」`,
+    defaultValue: '',
   })
   if (!res3.confirm) return
+  if (!isResetConfirmed(res3.content)) {
+    uni.showToast({ title: '输入不匹配，已取消', icon: 'none' })
+    return
+  }
 
-  // Execute reset
+  // Execute reset — 顺序/事务/归档表/重建预置全在 factory-reset.ts（P1-A）
   try {
     const db = await getDatabase()
-    // Drop all user data tables
-    const tables = [
-      'transactions', 'journal_entries', 'edit_history', 'transaction_tags',
-      'accounts', 'amortization_schedules', 'depreciation_configs',
-      'investment_lots', 'investment_valuations',
-      'budget_overall', 'budget_thresholds',
-      'tags', 'user_indicators', 'saved_reports',
-      'recurring_rules', 'split_transactions',
-    ]
-    for (const t of tables) {
-      await db.execute(`DELETE FROM ${t}`)
-    }
-    // Reset user-created subjects (keep preset subjects)
-    await db.execute(`DELETE FROM accounting_subjects WHERE is_system = 0`)
-    // Reset app settings except db_version
-    await db.execute(`DELETE FROM app_settings WHERE key != 'db_version'`)
-    uni.showToast({ title: '已恢复出厂设置' })
+    const report = await resetAllData(db)
+    uni.showToast({ title: `已恢复出厂设置（${report.subjectCount} 个预置科目已恢复）` })
     // Reload the page
     setTimeout(() => location.reload(), 1500)
   } catch (e: any) {
-    uni.showToast({ title: '操作失败: ' + (e.message || '未知错误') })
+    // 不允许静默失败：把真实原因说清楚
+    uni.showToast({ title: '重置失败: ' + (e?.message || '未知错误'), icon: 'none', duration: 3000 })
   }
 }
 </script>
@@ -165,6 +160,10 @@ async function resetApp() {
 }
 .s-item:active { background: #F7F4EE; }
 .s-item .stub-icon { color: #9E9790; font-size: 12px; }
+.arrow-icon {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 16px; height: 16px; color: #9E9790; font-size: 14px; line-height: 1;
+}
 .s-item-danger { border-color: #C44536; }
 .s-item-danger span:first-child { color: #C44536; }
 .s-item-hint { font-size: 11px; color: #9E9790; }

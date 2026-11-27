@@ -11,10 +11,15 @@
         <el-input v-model="filters.accountName" readonly placeholder="账户" @focus="pickAccount()" class="filter-input" />
         <el-button type="primary" size="small" @click="doSearch">搜索</el-button>
       </div>
+      <div v-if="activeTxType" class="filter-row">
+        <span class="type-chip" @click="clearTxType">
+          类型：{{ txTypeLabel(activeTxType) }} ✕
+        </span>
+      </div>
     </div>
 
     <div class="section">
-      <div class="section-title" v-if="results.length">共 {{ results.length }} 条结果</div>
+      <div class="section-title" v-if="results.length">共 {{ results.length }} 条结果<span v-if="activeTxType">（{{ txTypeLabel(activeTxType) }}）</span></div>
       <div v-for="tx in results" :key="tx.id" class="tx-item" @click="viewTx(tx)">
         <div class="tx-left">
           <span class="tx-subject">{{ tx.subjectName }}</span>
@@ -31,10 +36,11 @@
 
 <script setup lang="ts">
 import { ref, reactive } from 'vue'
-import {  onShow  } from '@/uni-shim'
+import { onLoad, onShow } from '@/uni-shim'
 import { useSubjectStore } from '@/stores/subjects'
 import { useAccountStore } from '@/stores/accounts'
 import { useTransactionStore } from '@/stores/transactions'
+import { buildSearchQuery, parseTxTypeParam, txTypeLabel } from './search-filters'
 import type { TransactionDetail } from '@/repositories/transaction-repo'
 
 const subjectStore = useSubjectStore()
@@ -43,6 +49,8 @@ const txStore = useTransactionStore()
 
 const searched = ref(false)
 const results = ref<TransactionDetail[]>([])
+/** 首页传进来的 `?type=`（income/expense/…），非法值保持 null */
+const activeTxType = ref<string | null>(null)
 
 const filters = reactive({
   startDate: '',
@@ -88,17 +96,30 @@ function pickAccount() {
 
 async function doSearch() {
   searched.value = true
-  results.value = await txStore.search({
-    startDate: filters.startDate || undefined,
-    endDate: filters.endDate || undefined,
-    subjectId: filters.subjectId || undefined,
-    accountId: filters.accountId || undefined,
-  })
+  results.value = await txStore.search(buildSearchQuery(filters, activeTxType.value))
+}
+
+/** 清掉 URL 带来的类型筛选，回到全部类型 */
+async function clearTxType() {
+  activeTxType.value = null
+  await doSearch()
 }
 
 function viewTx(tx: TransactionDetail) {
   uni.navigateTo({ url: `/pages/transactions/detail?id=${tx.id}` })
 }
+
+// UI-10：首页 `goPage('/pages/transactions/search?type=income')` 会带 type 参数，
+// 这里必须读出来作为初始筛选条件；非法值忽略（不报错、不影响其它筛选）。
+onLoad(async (opt) => {
+  const parsed = parseTxTypeParam(opt?.type)
+  if (!parsed) return
+  activeTxType.value = parsed
+  try {
+    await Promise.all([subjectStore.load(), accountStore.load()])
+  } catch { /* 列表名称为空也不影响按类型搜索 */ }
+  await doSearch()
+})
 
 onShow(() => {
   subjectStore.load()
@@ -115,6 +136,10 @@ onShow(() => {
 .filter-row { display: flex; gap: 6px; align-items: center; margin-bottom: 6px; }
 .sep { color: #9E9790; font-size: 14px; }
 .filter-input { flex: 1; }
+.type-chip {
+  font-size: 11px; color: #2D7D7A; background: #EDF6F5;
+  padding: 3px 10px; border-radius: 10px; cursor: pointer;
+}
 .section-title { font-size: 12px; color: #6B6560; margin-bottom: 6px; font-weight: 500; }
 .tx-item {
   display: flex; justify-content: space-between; align-items: center;

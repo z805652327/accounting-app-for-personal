@@ -1,5 +1,6 @@
 import type { IDatabase } from './index'
 
+/** uni-app App 端（plus.sqlite）原生接口 */
 interface PlusSqlite {
   openDatabase(params: {name: string; path: string}): void
   isOpenDatabase(params: {name: string; path: string}): boolean
@@ -14,12 +15,123 @@ interface PlusSqliteResult {
   data?: any[]
 }
 
-export class AppDatabase implements IDatabase {
+/** snake_case → camelCase。四端（h5 / capacitor / app / electron）统一的查询结果形态。 */
+export function camelizeRow<T>(row: Record<string, unknown>): T {
+  const mapped: Record<string, unknown> = {}
+  for (const key of Object.keys(row)) {
+    mapped[key.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase())] = row[key]
+  }
+  return mapped as T
+}
+
+export function camelizeRows<T>(rows: unknown[]): T[] {
+  return (rows ?? []).map(row => camelizeRow<T>(row as Record<string, unknown>))
+}
+
+/**
+ * App 端（plus.sqlite）与 Electron 端（preload 桥）的共用基类 —— DB-06。
+ *
+ * 与 Lead 修完的 h5 / capacitor 语义对齐的四条：
+ *   1. `PRAGMA foreign_keys=ON`：init 时每个连接都设；重建/迁移期间由 migrations.ts
+ *      临时关闭并在结束后恢复（PRAGMA 是 per-connection 的）。
+ *   2. 查询结果 snake_case → camelCase：映射逻辑只有 camelizeRows 一份，
+ *      即使桥接层（electron 主进程）已经映射过也幂等。
+ *   3. 事务：嵌套调用共享外层事务（内层不再 BEGIN），异常一律由最外层统一 ROLLBACK，
+ *      避免真 SQLite "cannot start a transaction within a transaction" 与半提交。
+ *   4. 落盘时机：这两端都是真 SQLite 文件，语句级提交即持久（Electron 主进程在
+ *      BEGIN..COMMIT 之外的每条语句后 saveDatabase），因此事务内不做额外的落盘动作 ——
+ *      与 h5/capacitor 的 "事务中不 flush、COMMIT 后统一落盘" 等价。
+ *
+ * 子类只需实现 run / select 两个原语；insert 默认用 `last_insert_rowid()`。
+ */
+export abstract class PlatformSqlDatabase implements IDatabase {
+  private txDepth = 0
+
+  /** 执行一条（或一段多语句）SQL */
+  protected abstract run(sql: string, params?: any[]): Promise<void>
+  /** 查询。子类返回前必须用 camelizeRows 处理（基类不再重复映射，避免双重开销） */
+  protected abstract select<T>(sql: string, params?: any[]): Promise<T[]>
+
+  /** 事务是否进行中（与 H5Database.inTransaction 同名，供 UI/服务判断落盘时机） */
+  get inTransaction(): boolean {
+    return this.txDepth > 0
+  }
+
+  async init(): Promise<void> {
+    await this.ensurePragmas()
+  }
+
+  async close(): Promise<void> {
+    // 连接由平台自己管理（plus.closeDatabase / electron 主进程 will-quit）
+  }
+
+  /** 每个新连接都必须重设的 PRAGMA */
+  protected async ensurePragmas(): Promise<void> {
+    await this.run('PRAGMA foreign_keys=ON')
+  }
+
+  async execute(sql: string, params?: any[]): Promise<void> {
+    await this.run(sql, params)
+  }
+
+  async query<T>(sql: string, params?: any[]): Promise<T[]> {
+    return this.select<T>(sql, params)
+  }
+
+  async queryOne<T>(sql: string, params?: any[]): Promise<T | null> {
+    const rows = await this.query<T>(sql, params)
+    return rows.length > 0 ? rows[0] : null
+  }
+
+  async insert(sql: string, params?: any[]): Promise<number> {
+    await this.run(sql, params)
+    return this.lastInsertRowid()
+  }
+
+  protected async lastInsertRowid(): Promise<number> {
+    const row = await this.queryOne<Record<string, unknown>>('SELECT last_insert_rowid() AS id')
+    if (!row) return 0
+    const id = Number(Object.values(row)[0])
+    return Number.isFinite(id) ? id : 0
+  }
+
+  async transaction<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.txDepth > 0) {
+      // 内层：并入外层事务。这里绝不能 BEGIN，也不能吞异常。
+      this.txDepth++
+      try {
+        return await fn()
+      } finally {
+        this.txDepth--
+      }
+    }
+
+    await this.run('BEGIN')
+    this.txDepth = 1
+    try {
+      const result = await fn()
+      await this.run('COMMIT')
+      return result
+    } catch (e) {
+      try {
+        await this.run('ROLLBACK')
+      } catch {
+        // 连接已失效时 ROLLBACK 会再抛一次；保留原始错误
+      }
+      throw e
+    } finally {
+      this.txDepth = 0
+    }
+  }
+}
+
+export class AppDatabase extends PlatformSqlDatabase {
   private dbName: string
   private dbPath: string
   private sqlite: PlusSqlite | null = null
 
   constructor(dbName = 'accounting_app') {
+    super()
     this.dbName = dbName
     this.dbPath = `_doc/${dbName}.db`
   }
@@ -36,16 +148,18 @@ export class AppDatabase implements IDatabase {
       this.sqlite.openDatabase({name: this.dbName, path: this.dbPath})
     }
 
-    await this.execute('PRAGMA foreign_keys=ON')
+    // DB-06：与 h5 / capacitor 一致，每个连接都开外键
+    await this.ensurePragmas()
   }
 
   async close(): Promise<void> {
     if (this.sqlite) {
       this.sqlite.closeDatabase({name: this.dbName})
+      this.sqlite = null
     }
   }
 
-  async execute(sql: string, params?: any[]): Promise<void> {
+  protected async run(sql: string, params?: any[]): Promise<void> {
     if (!this.sqlite) throw new Error('Database not initialized')
     const result = await this.sqlite.executeSql({
       name: this.dbName,
@@ -57,7 +171,7 @@ export class AppDatabase implements IDatabase {
     }
   }
 
-  async query<T>(sql: string, params?: any[]): Promise<T[]> {
+  protected async select<T>(sql: string, params?: any[]): Promise<T[]> {
     if (!this.sqlite) throw new Error('Database not initialized')
     const result = await this.sqlite.selectSql({
       name: this.dbName,
@@ -68,36 +182,6 @@ export class AppDatabase implements IDatabase {
       throw new Error(result.message || 'SQL query error')
     }
     // Convert snake_case keys to camelCase to match TypeScript interfaces
-    return ((result.data || []) as any[]).map(row => {
-      const mapped: Record<string, unknown> = {}
-      for (const key of Object.keys(row)) {
-        const camelKey = key.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase())
-        mapped[camelKey] = row[key]
-      }
-      return mapped as T
-    })
-  }
-
-  async queryOne<T>(sql: string, params?: any[]): Promise<T | null> {
-    const rows = await this.query<T>(sql, params)
-    return rows.length > 0 ? rows[0] : null
-  }
-
-  async insert(sql: string, params?: any[]): Promise<number> {
-    await this.execute(sql, params)
-    const row = await this.queryOne<{id: number}>('SELECT last_insert_rowid() as id')
-    return row?.id ?? 0
-  }
-
-  async transaction<T>(fn: () => Promise<T>): Promise<T> {
-    await this.execute('BEGIN')
-    try {
-      const result = await fn()
-      await this.execute('COMMIT')
-      return result
-    } catch (e) {
-      await this.execute('ROLLBACK')
-      throw e
-    }
+    return camelizeRows<T>(result.data || [])
   }
 }

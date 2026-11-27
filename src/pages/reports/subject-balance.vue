@@ -34,7 +34,7 @@
 
 <script setup lang="ts">
 import { ref } from 'vue'
-import {  onShow  } from '@/uni-shim'
+import {  onLoad, onShow  } from '@/uni-shim'
 import { getDatabase } from '@/database/factory'
 import { BalanceCalculator } from '@/services/balance-calculator'
 
@@ -42,15 +42,38 @@ const balances = ref<any[]>([])
 const periodStr = ref('')
 let loaded = false
 
+/** 'YYYY-MM' / 'YYYY-M' / 'YYYYMM' / 'YYYY-MM-DD' → 'YYYY-MM'；非法返回 '' */
+function normalizePeriod(raw?: string | null): string {
+  if (!raw) return ''
+  const m = String(raw).trim().match(/^(\d{4})[-/.]?(\d{1,2})/)
+  if (!m) return ''
+  const y = Number(m[1])
+  const mo = Number(m[2])
+  if (!(y >= 1900 && y <= 3000) || !(mo >= 1 && mo <= 12)) return ''
+  return `${y}-${String(mo).padStart(2, '0')}`
+}
+
+function currentPeriod(): string {
+  const now = new Date()
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`
+}
+
 function drillDown(row: any) {
   const id = Number(row.subjectId)
   uni.navigateTo({ url: `/pages/reports/subject-detail?id=${id}` })
 }
 
+// UI-10: 首页/报表首页会带 ?period=YYYY-MM 进来，必须应用它
+onLoad((opt?: any) => {
+  const period = normalizePeriod(opt?.period)
+  if (!period) return
+  periodStr.value = period
+  // 若 onShow 已经先跑过（默认期间），这里补一次按传入期间的加载
+  if (loaded) loadData()
+})
+
 onShow(async () => {
-  if (!periodStr.value) {
-    periodStr.value = `${new Date().getFullYear()}-${String(new Date().getMonth()+1).padStart(2,'0')}`
-  }
+  if (!periodStr.value) periodStr.value = currentPeriod()
   // Only auto-reload on first show; month picker triggers manual reloads
   if (!loaded) {
     loaded = true
@@ -59,7 +82,8 @@ onShow(async () => {
 })
 
 function onPeriodChange(e: any) {
-  periodStr.value = e.detail.value
+  const period = normalizePeriod(e?.detail?.value)
+  periodStr.value = period || currentPeriod()
   loadData()
 }
 

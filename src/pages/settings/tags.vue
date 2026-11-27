@@ -4,7 +4,7 @@
       <div v-for="tag in tags" :key="tag.id" class="tag-item">
         <div class="tag-color" :style="{background: tag.color || '#007AFF'}"></div>
         <span class="tag-name">{{ tag.name }}</span>
-        <span name="close" color="#C44536" size="14px" @click="delTag(tag.id)"></span>
+        <span class="del-btn" role="button" aria-label="删除标签" @click.stop="delTag(tag.id)">✕</span>
       </div>
       <div v-if="tags.length === 0" class="empty">暂无标签</div>
     </div>
@@ -71,6 +71,23 @@ async function delTag(id: number) {
 .tag-item { display: flex; align-items: center; padding: 6px 0; border-bottom: 1px solid #EDE8E0; }
 .tag-color { width: 10px; height: 10px; border-radius: 50%; margin-right: 8px; }
 .tag-name { flex: 1; font-size: 14px; }
+/* 可点击删除热区（替代不存在的 uni-icons） */
+.del-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
+  border-radius: 6px;
+  color: #C44536;
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+  user-select: none;
+
+  &:active { background: #FDF4F2; }
+}
 .empty { text-align: center; color: #9E9790; padding: 20px; font-size: 13px; }
 .add-section { background: #FDFCF9; border-radius: 8px; padding: 14px; }
 .color-picker { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 4px; }

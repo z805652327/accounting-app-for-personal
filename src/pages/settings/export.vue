@@ -40,14 +40,17 @@
       </div>
     </div>
 
-    <!-- Export path (Capacitor/Android only) -->
+    <!-- Export location (Capacitor/Android only) -->
     <div class="section" v-if="isCapacitor">
-      <div class="section-title">导出路径</div>
+      <div class="section-title">导出位置</div>
       <div class="card">
         <div class="form-row">
-          <span class="label">保存目录</span>
-          <el-input v-model="exportPath" placeholder="/Download/FinBook" />
-          <span class="hint">文件将保存到内部存储的此目录下</span>
+          <span class="label">保存位置</span>
+          <span class="path-hint">应用文档目录（应用私有）</span>
+          <span class="hint">
+            Android 11+ 不再允许应用直接写 /Download（MANAGE_EXTERNAL_STORAGE 未授权）。
+            导出完成后会弹出系统分享面板，您可以自己选择另存到「下载」或发送到其它应用。
+          </span>
         </div>
       </div>
     </div>
@@ -59,27 +62,59 @@ import { uni } from '@/uni-shim'
 import { ref, onMounted } from 'vue'
 import { getDatabase } from '@/database/factory'
 import { ExcelExportService } from '@/services/excel-export.service'
+import { isPinEnabled, verifyPinFromDb, PIN_LENGTH } from '@/stores/security'
+import {
+  transactionExportName, reportExportName, saveExport,
+  androidStoragePlan, shareResultToast,
+} from './export-utils'
 
 const isCapacitor = ref(false)
-const exportPath = ref('/Download/FinBook')
 
 onMounted(() => {
   try { isCapacitor.value = !!(window as any).Capacitor?.isNativePlatform() }
   catch { isCapacitor.value = false }
 })
 
+/**
+ * 调系统分享面板。
+ *
+ * 注意：这里必须是**字面量**动态 import。之前的写法把模块名放进变量、并加了
+ * vite-ignore 注释让 Vite 跳过解析，于是 `@capacitor/share` 根本不会被打进产物；
+ * 而 Android WebView 没有模块解析器，裸模块名在运行期必然失败 ——
+ * 表现就是"插件装了但分享面板永远不弹"。
+ * 字面量写法则会被 Vite 抽成独立 chunk 打进 APK，运行期才真的能加载。
+ */
+async function tryShareFile(uri: string, filename: string): Promise<boolean> {
+  try {
+    const mod: any = await import('@capacitor/share')
+    const Share = mod?.Share ?? mod?.default
+    if (!Share || typeof Share.share !== 'function') return false
+    const can = await Share.canShare?.()
+    if (can && can.value === false) return false
+    await Share.share({ title: filename, url: uri, dialogTitle: '保存 / 分享导出文件' })
+    return true
+  } catch (e: any) {
+    console.warn('[export] @capacitor/share 不可用（平台不支持或未安装）:', e?.message || e)
+    return false
+  }
+}
+
 async function checkPin(): Promise<boolean> {
   const db = await getDatabase()
-  const row = await db.queryOne<{value: string}>("SELECT value FROM app_settings WHERE key = 'app_pin'")
-  if (!row?.value) return true // no PIN set
+  // UI-01 / WP-F1：应用锁迁移到加盐哈希后，明文 `app_pin` 行已被删除。
+  // 用 `!row?.value` 判断会恒为 true → 导出等于没有密码校验（安全退化）。
+  if (!await isPinEnabled(db)) return true
   return new Promise<boolean>((resolve) => {
     uni.showModal({
       title: '导出需要验证密码',
       content: '请输入您设置的应用锁密码以继续',
       editable: true,
-      placeholderText: '6位数字密码',
-      success: (res: any) => {
-        if (res.confirm && res.content === row.value) {
+      inputType: 'password',
+      placeholderText: `${PIN_LENGTH}位数字密码`,
+      maxlength: PIN_LENGTH,
+      success: async (res: any) => {
+        // verifyPinFromDb 同时兼容旧的明文 PIN（校验通过后自动升级为哈希）
+        if (res.confirm && await verifyPinFromDb(db, String(res.content ?? ''))) {
           resolve(true)
         } else {
           uni.showToast({ title: '密码错误或已取消', icon: 'none' })
@@ -97,30 +132,41 @@ const fmt = ref('csv')
 const loading = ref(false)
 
 async function downloadBlob(data: Uint8Array | string, filename: string, mime: string) {
-  // Capacitor/Android: request permission, save to ExternalStorage
+  // Capacitor/Android：写应用私有目录 + 系统分享面板（不再假装写 /Download）
   if (isCapacitor.value) {
+    const content = typeof data === 'string' ? data : new Uint8Array(data)
+    let savedLabel = ''
+    let savedUri = ''
     try {
       const { Filesystem, Directory } = await import('@capacitor/filesystem')
-      try { await Filesystem.requestPermissions() } catch {}
-      const content = typeof data === 'string' ? data : new Uint8Array(data)
-      const fp = exportPath.value.replace(/\/$/, '') + '/' + filename
-      try {
-        await Filesystem.writeFile({ path: fp, data: typeof content === 'string' ? content : new Uint8Array(content), directory: Directory.ExternalStorage, recursive: true })
-        uni.showToast({ title: '已保存到: ' + fp })
-        return
-      } catch (e1: any) {
-        console.warn('ExternalStorage failed:', e1.message)
-        try {
-          await Filesystem.writeFile({ path: filename, data: typeof content === 'string' ? content : new Uint8Array(content), directory: Directory.Data })
-          uni.showToast({ title: '已保存到应用数据目录' })
-          return
-        } catch {}
-        throw e1
+      const dirMap: Record<string, any> = {
+        Documents: (Directory as any).Documents,
+        Data: Directory.Data,
       }
+      let lastErr: any = null
+      for (const step of androidStoragePlan()) {
+        const dir = dirMap[step.directory]
+        if (dir === undefined) continue
+        try {
+          await Filesystem.writeFile({ path: filename, data: content, directory: dir, recursive: true })
+          savedLabel = step.label
+          try {
+            savedUri = (await Filesystem.getUri({ path: filename, directory: dir })).uri
+          } catch { /* 拿不到 uri 就只提示路径 */ }
+          break
+        } catch (e) {
+          lastErr = e
+        }
+      }
+      if (!savedLabel) throw lastErr ?? new Error('写入失败')
     } catch (e: any) {
-      uni.showToast({ title: '保存失败: ' + (e.message || '未知错误'), icon: 'none' })
+      uni.showToast({ title: '保存失败: ' + (e?.message || '未知错误'), icon: 'none' })
       return
     }
+
+    const shared = savedUri ? await tryShareFile(savedUri, filename) : false
+    uni.showToast({ title: shareResultToast(shared, savedLabel, filename), icon: 'none', duration: 3000 })
+    return
   }
   // Desktop/Browser: download via blob
   const blob = typeof data === 'string'
@@ -131,6 +177,8 @@ async function downloadBlob(data: Uint8Array | string, filename: string, mime: s
   a.href = url
   a.download = filename
   a.click()
+  // 让浏览器真正开始抓取后再回收 URL，否则大文件可能被截断（UI-09）
+  await new Promise<void>((resolve) => setTimeout(resolve, 0))
   URL.revokeObjectURL(url)
 }
 
@@ -161,22 +209,38 @@ async function doExportTx() {
       const indicators = await db.query('SELECT * FROM user_indicators')
       const savedReports = await db.query('SELECT * FROM saved_reports')
 
+      // format/version 供导入端做版本校验（UI-07）
       const data = {
+        format: 'finbook-backup',
+        version: 2,
         exportedAt: new Date().toISOString(),
         subjects, accounts, transactions, journalEntries: entries,
         amortizationSchedules: amortization, depreciationConfigs: depreciation,
         budgets, budgetThresholds: thresholds,
         userIndicators: indicators, savedReports,
       }
-      downloadBlob(JSON.stringify(data, null, 2), 'accounting_full_backup.json', 'application/json')
+      const filename = transactionExportName('json')
+      // await：写盘完成前不宣布成功（UI-09）
+      await saveExport({
+        data: JSON.stringify(data, null, 2),
+        filename,
+        mime: 'application/json',
+        downloadBlob,
+      })
+      uni.showToast({ title: '已导出 ' + filename, icon: 'success' })
     } else if (fmt.value === 'csv') {
       const csv = await svc.exportTransactionsCSV(opts)
-      downloadBlob(csv, `transactions_${startDate.value || 'all'}.csv`, 'text/csv;charset=utf-8')
+      const filename = transactionExportName('csv', startDate.value)
+      await saveExport({ data: csv, filename, mime: 'text/csv;charset=utf-8', downloadBlob })
+      uni.showToast({ title: '已导出 ' + filename, icon: 'success' })
     } else {
       const xlsx = await svc.exportTransactionsXLSX(opts)
-      downloadBlob(xlsx, `transactions_${startDate.value || 'all'}.xlsx`, 'application/vnd.ms-excel')
+      const filename = transactionExportName('xlsx', startDate.value)
+      await saveExport({ data: xlsx, filename, mime: 'application/vnd.ms-excel', downloadBlob })
+      uni.showToast({ title: '已导出 ' + filename, icon: 'success' })
     }
-    uni.showToast({ title: '导出成功', icon: 'success' })
+  } catch (e: any) {
+    uni.showToast({ title: '导出失败: ' + (e?.message || e), icon: 'none' })
   } finally {
     loading.value = false
   }
@@ -200,16 +264,18 @@ async function doExportReport(type: string) {
     let filename: string
     if (type === 'balance') {
       data = await svc.exportBalanceSheet(y, m)
-      filename = `balance_sheet_${month}.xlsx`
+      filename = reportExportName('balance', month)
     } else if (type === 'income') {
       data = await svc.exportIncomeStatement(y, m)
-      filename = `income_statement_${month}.xlsx`
+      filename = reportExportName('income', month)
     } else {
       data = await svc.exportIndicators(y, m)
-      filename = `indicators_${month}.xlsx`
+      filename = reportExportName('indicators', month)
     }
-    downloadBlob(data, filename, 'application/vnd.ms-excel')
-    uni.showToast({ title: '导出成功', icon: 'success' })
+    await saveExport({ data, filename, mime: 'application/vnd.ms-excel', downloadBlob })
+    uni.showToast({ title: '已导出 ' + filename, icon: 'success' })
+  } catch (e: any) {
+    uni.showToast({ title: '导出失败: ' + (e?.message || e), icon: 'none' })
   } finally {
     loading.value = false
   }
@@ -231,4 +297,5 @@ async function doExportReport(type: string) {
 .fmt-chip.active { background: #C44536; color: #fff; }
 .btn-stack { display: flex; flex-direction: column; gap: 6px; }
 .hint { font-size: 11px; color: #9E9790; margin-top: 4px; display: block; }
+.path-hint { font-size: 13px; color: #1C1915; display: block; }
 </style>

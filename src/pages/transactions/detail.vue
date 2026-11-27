@@ -29,7 +29,7 @@
       <div class="section-title">会计分录</div>
       <div v-for="je in entries" :key="je.id" class="entry-row">
         <span :class="['dir', je.direction]">{{ je.direction === 'debit' ? '借' : '贷' }}</span>
-        <span class="entry-subject">科目#{{ je.subjectId }}</span>
+        <span class="entry-subject">{{ entrySubjectName(je) }}</span>
         <span class="entry-amount">¥{{ je.amount.toFixed(2) }}</span>
       </div>
     </div>
@@ -59,6 +59,12 @@ import type { JournalEntry, EditHistory } from '@/types'
 const tx = ref<TransactionDetail | null>(null)
 const entries = ref<JournalEntry[]>([])
 const history = ref<EditHistory[]>([])
+const subjectNames = ref<Map<number, string>>(new Map())
+/** 分录科目名：查不到时才退回 id，方便排查而不是静默显示内部编号 */
+function entrySubjectName(je: JournalEntry): string {
+  if (!je.subjectId) return '—'
+  return subjectNames.value.get(je.subjectId) ?? `科目#${je.subjectId}`
+}
 const recLoading = ref(false)
 const isExpense = computed(() => ['expense','salary','asset_purchase','loan_repay','prepaid_amortize','credit_card_spend'].includes(tx.value?.txType || ''))
 const typeName = computed(() => {
@@ -75,14 +81,17 @@ const typeName = computed(() => {
 async function load(id: number) {
   const db = await getDatabase()
   const repo = new TransactionRepository(db)
-  tx.value = (await repo.findDetails({ limit: 1, offset: 0 }))[0] || null
-  // Find by id directly
   const t = await repo.findById(id)
   if (t) {
     entries.value = await repo.getJournalEntries(id)
     history.value = await db.query<EditHistory>(
       'SELECT * FROM edit_history WHERE transaction_id = ? ORDER BY created_at DESC', [id]
     )
+    // 分录里只有 subject_id，界面必须显示科目名 —— 之前落成"科目#50"这种内部 id
+    const subs = await db.query<{ id: number; code: string; name: string }>(
+      'SELECT id, code, name FROM accounting_subjects'
+    )
+    subjectNames.value = new Map(subs.map(s => [s.id, `${s.code} ${s.name}`]))
     // Reload detail
     const all = await repo.findDetails({ limit: 1000 })
     tx.value = all.find(d => d.id === id) || null
@@ -110,14 +119,14 @@ async function toggleReconciled() {
 
 function deleteTx() {
   if (!tx.value) return
-  uni.showModal({ title: '确认删除', content: '删除后分录将一并移除，确定？', success: async (r) => {
+  uni.showModal({ title: '确认删除', content: '删除后可在「最近删除」里恢复，确定？', success: async (r) => {
     if (r.confirm) {
       const db = await getDatabase()
       const repo = new TransactionRepository(db)
-      const entries = await repo.getJournalEntries(tx.value!.id)
-      for (const je of entries) {
-        await db.execute('DELETE FROM journal_entries WHERE id = ?', [je.id])
-      }
+      // 只做软删除。分录必须保留 —— 报表是按 journal_entries JOIN transactions(is_deleted=0) 算的，
+      // 这里若先把分录物理删掉，回收站里"恢复"回来的就是一条没有分录的空壳：
+      // 列表能看到、金额和报表永远不认，账实分离且不可自愈。
+      // 物理删除（含级联清分录）只走 TransactionRepository.permanentDelete。
       await repo.softDelete(tx.value!.id)
       await repo.recordEditHistory(tx.value!.id, 'user_delete', { deleted: { old: false, new: true } })
       uni.showToast({ title: '已删除' })

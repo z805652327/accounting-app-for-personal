@@ -10,7 +10,7 @@
           <span class="action-toggle" @click="doToggle(rule)">
             {{ rule.isActive ? '暂停' : '启用' }}
           </span>
-          <span name="close" color="#C44536" size="14px" @click="doRemove(rule.id)"></span>
+          <span class="del-btn" role="button" aria-label="删除定期规则" @click.stop="doRemove(rule.id)">✕</span>
         </div>
       </div>
       <div class="card-body">
@@ -240,6 +240,23 @@ onShow(() => load())
 .paused-badge { font-size: 10px; color: #FF9500; background: #FFF3E0; padding: 1px 6px; border-radius: 10px; }
 .card-actions { display: flex; align-items: center; gap: 8px; }
 .action-toggle { font-size: 12px; color: #C44536; }
+/* 可点击删除热区（替代不存在的 uni-icons） */
+.del-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
+  border-radius: 6px;
+  color: #C44536;
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+  user-select: none;
+
+  &:active { background: #FDF4F2; }
+}
 .card-body { display: flex; flex-wrap: wrap; gap: 5px; font-size: 12px; color: #6B6560; }
 .body-item { background: #F2EFE9; padding: 2px 7px; border-radius: 4px; }
 .card-footer { display: flex; gap: 8px; margin-top: 5px; }

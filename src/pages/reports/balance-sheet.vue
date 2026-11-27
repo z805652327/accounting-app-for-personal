@@ -59,19 +59,32 @@
 
 <script setup lang="ts">
 import { ref } from 'vue'
-import {  onShow  } from '@/uni-shim'
+import {  onLoad, onShow  } from '@/uni-shim'
 import { getDatabase } from '@/database/factory'
 import { ReportGenerator } from '@/services/report-generator'
 
 const data = ref<any>(null)
 let initPeriod = ''
+let rendered = false
 
-onShow(async () => {
-  // Use current period on first load; subsequent shows refetch with same period
-  if (!initPeriod) {
-    const now = new Date()
-    initPeriod = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`
-  }
+/** 'YYYY-MM' / 'YYYY-M' / 'YYYYMM' / 'YYYY-MM-DD' → 'YYYY-MM'；非法返回 '' */
+function normalizePeriod(raw?: string | null): string {
+  if (!raw) return ''
+  const m = String(raw).trim().match(/^(\d{4})[-/.]?(\d{1,2})/)
+  if (!m) return ''
+  const y = Number(m[1])
+  const mo = Number(m[2])
+  if (!(y >= 1900 && y <= 3000) || !(mo >= 1 && mo <= 12)) return ''
+  return `${y}-${String(mo).padStart(2, '0')}`
+}
+
+function currentPeriod(): string {
+  const now = new Date()
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`
+}
+
+async function refresh() {
+  if (!initPeriod) initPeriod = currentPeriod()
   try {
     const [y, m] = initPeriod.split('-').map(Number)
     const db = await getDatabase()
@@ -81,6 +94,20 @@ onShow(async () => {
     console.error('Balance sheet error:', e)
     uni.showToast({ title: '生成报表失败', icon: 'none' })
   }
+}
+
+// UI-10: 首页/报表首页会带 ?period=YYYY-MM 进来，必须应用它
+onLoad((opt?: any) => {
+  const period = normalizePeriod(opt?.period)
+  if (!period) return
+  initPeriod = period
+  // 若 onShow 已经先跑过（默认期间），这里补一次按传入期间的刷新
+  if (rendered) refresh()
+})
+
+onShow(async () => {
+  rendered = true
+  await refresh()
 })
 
 function formatAmount(n: number): string {

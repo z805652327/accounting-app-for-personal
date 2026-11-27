@@ -177,7 +177,7 @@ async function doAdd() {
 async function doEdit() {
   const res = await uni.showModal({
     title: '确认修改',
-    content: `修改后剩余期间月折旧额将重新计算。确认修改？`,
+    content: `已提折旧不受影响，剩余期间按新的剩余可折旧额平均分摊（不会超过 原值 − 残值）。确认修改？`,
   })
   if (!res.confirm) return
   editing.value = true

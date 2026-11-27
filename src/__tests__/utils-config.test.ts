@@ -13,8 +13,11 @@ describe('formatMoney', () => {
     expect(formatMoney(100)).toBe('¥100.00')
   })
 
-  it('should handle negative numbers', () => {
-    expect(formatMoney(-50)).toBe('¥50.00')
+  // RG-07: the previous expectation ('¥50.00') locked in a Math.abs bug that
+  // silently dropped the minus sign. This assertion is the one documented
+  // exception to the "never weaken an assertion" rule — it is now stricter.
+  it('should keep the sign on negative numbers', () => {
+    expect(formatMoney(-50)).toBe('-¥50.00')
   })
 
   it('should format to 2 decimal places', () => {

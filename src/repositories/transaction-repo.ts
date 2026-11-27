@@ -1,17 +1,40 @@
 import type { IDatabase } from '@/database'
 import type { Transaction, JournalEntry } from '@/types'
 
-export interface TransactionDetail extends Transaction {
+export interface TransactionRow extends Transaction {
+  /** 软删除日期 YYYY-MM-DD，NULL = 未删除（schema v2 新增列） */
+  deletedAt?: string | null
+}
+
+export interface TransactionDetail extends TransactionRow {
   subjectName: string
   accountName?: string
   toAccountName?: string
 }
 
+/** 软删除保留期（天）——超过该天数的软删除交易会被 purgeExpired 物理清掉 */
+export const SOFT_DELETE_RETENTION_DAYS = 30
+
+/** 本地日期字符串 YYYY-MM-DD（不经过 UTC，不会出现负时区差一天） */
+export function localDateStr(date: Date = new Date()): string {
+  const y = date.getFullYear()
+  const m = String(date.getMonth() + 1).padStart(2, '0')
+  const d = String(date.getDate()).padStart(2, '0')
+  return `${y}-${m}-${d}`
+}
+
+/** 相对今天的第 N 天前的本地日期字符串 */
+export function daysAgoStr(days: number, from: Date = new Date()): string {
+  const base = new Date(from.getFullYear(), from.getMonth(), from.getDate())
+  base.setDate(base.getDate() - days)
+  return localDateStr(base)
+}
+
 export class TransactionRepository {
   constructor(private db: IDatabase) {}
 
-  async findById(id: number): Promise<Transaction | null> {
-    return this.db.queryOne<Transaction>(
+  async findById(id: number): Promise<TransactionRow | null> {
+    return this.db.queryOne<TransactionRow>(
       'SELECT * FROM transactions WHERE id = ?', [id]
     )
   }
@@ -43,8 +66,19 @@ export class TransactionRepository {
     if (filters.txType) { sql += ' AND t.tx_type = ?'; params.push(filters.txType) }
 
     sql += ' ORDER BY t.tx_date DESC, t.id DESC'
-    if (filters.limit) { sql += ' LIMIT ?'; params.push(filters.limit) }
-    if (filters.offset) { sql += ' OFFSET ?'; params.push(filters.offset) }
+
+    // RP-03: SQLite 只允许在 LIMIT 之后出现 OFFSET。
+    // 只传 offset 时必须补 `LIMIT -1`（SQLite 语义 = 不限条数），否则语法错误。
+    if (filters.limit) {
+      sql += ' LIMIT ?'
+      params.push(filters.limit)
+    } else if (filters.offset) {
+      sql += ' LIMIT -1'
+    }
+    if (filters.offset) {
+      sql += ' OFFSET ?'
+      params.push(filters.offset)
+    }
 
     return this.db.query<TransactionDetail>(sql, params)
   }
@@ -82,13 +116,18 @@ export class TransactionRepository {
     )
   }
 
+  /**
+   * RP-01: 软删除必须同时写 deleted_at = 今天（本地 YYYY-MM-DD），
+   * 后续 findDeleted / purgeExpired 的 30 天窗口一律以 deleted_at 为准。
+   */
   async softDelete(id: number): Promise<void> {
     const current = await this.findById(id)
     if (!current) throw new Error('交易不存在')
     if (current.isDeleted) throw new Error('交易已被删除')
     if (current.archived) throw new Error('已归档的交易无法删除')
     await this.db.execute(
-      'UPDATE transactions SET is_deleted = 1 WHERE id = ?', [id]
+      'UPDATE transactions SET is_deleted = 1, deleted_at = ? WHERE id = ?',
+      [localDateStr(), id]
     )
   }
 
@@ -98,41 +137,48 @@ export class TransactionRepository {
     if (!current) throw new Error('交易不存在')
     if (!current.isDeleted) throw new Error('该交易未被删除')
     await this.db.execute(
-      'UPDATE transactions SET is_deleted = 0 WHERE id = ?', [id]
+      'UPDATE transactions SET is_deleted = 0, deleted_at = NULL WHERE id = ?', [id]
     )
   }
 
-  /** Permanently delete a soft-deleted transaction and its journal entries.
-   *  If the transaction is archived (>60 days), generates reverse entries to restore balances. */
+  /**
+   * RP-02: 永久删除一条已软删除的交易及其所有从属数据。
+   * - 守卫：只有已软删除（回收站里）的交易才能被物理删除，活跃交易必须先 softDelete。
+   * - 级联：journal_entries / edit_history / transaction_tags /
+   *         split_transactions / amortization_schedules / pending_items
+   * - 全部 DELETE 包在一个 db.transaction 里（任一步失败整体回滚）。
+   * - 原先「归档交易先写冲回分录、随后又被自己删掉」的死代码已移除。
+   */
   async permanentDelete(id: number): Promise<void> {
     const current = await this.findById(id)
     if (!current) throw new Error('交易不存在')
+    if (!current.isDeleted) throw new Error('活跃交易不能永久删除，请先软删除')
 
-    // For archived transactions: generate reverse entries before deletion
-    if (current.archived) {
-      const entries = await this.getJournalEntries(id)
-      const today = new Date().toISOString().slice(0, 10)
-      for (const je of entries) {
-        const reverseDir = je.direction === 'debit' ? 'credit' : 'debit'
-        await this.db.insert(
-          `INSERT INTO journal_entries (transaction_id, account_id, subject_id, l3_subject_id, direction, amount, entry_date)
-           VALUES (?, ?, ?, ?, ?, ?, ?)`,
-          [id, je.accountId, je.subjectId, je.l3SubjectId, reverseDir, je.amount, today]
-        )
-      }
-    }
-
-    await this.db.execute('DELETE FROM journal_entries WHERE transaction_id = ?', [id])
-    await this.db.execute('DELETE FROM edit_history WHERE transaction_id = ?', [id])
-    await this.db.execute('DELETE FROM transaction_tags WHERE transaction_id = ?', [id])
-    await this.db.execute('DELETE FROM transactions WHERE id = ?', [id])
+    await this.db.transaction(async () => {
+      // pending_items 通过 reference_id 间接指向 amortization_schedules，
+      // 必须在删 schedule 之前清掉（reference_id 没有外键约束，不会自动级联）。
+      await this.db.execute(
+        `DELETE FROM pending_items
+          WHERE item_type = 'amortization'
+            AND reference_id IN (SELECT id FROM amortization_schedules WHERE transaction_id = ?)`,
+        [id]
+      )
+      await this.db.execute('DELETE FROM journal_entries WHERE transaction_id = ?', [id])
+      await this.db.execute('DELETE FROM edit_history WHERE transaction_id = ?', [id])
+      await this.db.execute('DELETE FROM transaction_tags WHERE transaction_id = ?', [id])
+      await this.db.execute('DELETE FROM split_transactions WHERE transaction_id = ?', [id])
+      await this.db.execute('DELETE FROM amortization_schedules WHERE transaction_id = ?', [id])
+      await this.db.execute('DELETE FROM transactions WHERE id = ?', [id])
+    })
   }
 
-  /** List recently deleted transactions (last 30 days) */
+  /**
+   * RP-01: 回收站列表 —— 30 天窗口只看 deleted_at。
+   * v1 历史软删除行由 WP-A 的迁移回填 `deleted_at = tx_date`，活跃行恒为 NULL，
+   * 因此这里不再需要回落到 tx_date。
+   */
   async findDeleted(): Promise<TransactionDetail[]> {
-    const thirtyDaysAgo = new Date()
-    thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30)
-    const cutoff = thirtyDaysAgo.toISOString().slice(0, 10)
+    const cutoff = daysAgoStr(SOFT_DELETE_RETENTION_DAYS)
 
     return this.db.query<TransactionDetail>(
       `SELECT t.*, s.name as subjectName,
@@ -141,20 +187,24 @@ export class TransactionRepository {
        LEFT JOIN accounting_subjects s ON t.subject_id = s.id
        LEFT JOIN accounts a1 ON t.account_id = a1.id
        LEFT JOIN accounts a2 ON t.to_account_id = a2.id
-       WHERE t.is_deleted = 1 AND t.tx_date >= ?
-       ORDER BY t.tx_date DESC, t.id DESC`,
+       WHERE t.is_deleted = 1 AND t.deleted_at IS NOT NULL AND t.deleted_at >= ?
+       ORDER BY t.deleted_at DESC, t.id DESC`,
       [cutoff]
     )
   }
 
-  /** Auto-purge soft-deleted transactions older than 30 days */
+  /** RP-01: 自动清理软删除超过 30 天的交易（只按 deleted_at 判定） */
   async purgeExpired(): Promise<number> {
-    const thirtyDaysAgo = new Date()
-    thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30)
-    const cutoff = thirtyDaysAgo.toISOString().slice(0, 10)
+    // 幂等自愈：任何绕过 softDelete 直接置 is_deleted=1 的行（如老库、外部导入）
+    // 在这里补齐 deleted_at，避免它既不在回收站、也永远清不掉的泄漏。
+    await this.db.execute(
+      'UPDATE transactions SET deleted_at = tx_date WHERE is_deleted = 1 AND deleted_at IS NULL'
+    )
+
+    const cutoff = daysAgoStr(SOFT_DELETE_RETENTION_DAYS)
 
     const expired = await this.db.query<{id: number}>(
-      'SELECT id FROM transactions WHERE is_deleted = 1 AND tx_date < ?',
+      'SELECT id FROM transactions WHERE is_deleted = 1 AND deleted_at < ?',
       [cutoff]
     )
     for (const tx of expired) {

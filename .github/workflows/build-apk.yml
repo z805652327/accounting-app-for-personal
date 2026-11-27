@@ -3,7 +3,11 @@ name: Build Android APK
 on:
   push:
     branches: [main, master]
+    tags: ['v*']
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -11,6 +15,15 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Read version
+        id: ver
+        run: |
+          VERSION=$(node -p "JSON.parse(require('fs').readFileSync('package.json','utf8')).version")
+          CODE=$(node -p "parseInt(JSON.parse(require('fs').readFileSync('package.json','utf8')).version.split('.').join('').padEnd(3,'0').slice(0,6))")
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "code=$CODE" >> "$GITHUB_OUTPUT"
+          echo "Resolved version: $VERSION (code $CODE)"
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -21,8 +34,29 @@ jobs:
       - name: Install dependencies
         run: npm ci --legacy-peer-deps
 
+      - name: Type check (BF-07)
+        # 14.6k 行 TS 此前从未类型检查过。2026-11-28 复测 `tsc --noEmit` 已 0 error，
+        # 所以从"只加脚本"升级为门禁；如果它因他人并行改动而红，删掉本步骤即可回退。
+        run: npm run typecheck
+
       - name: Build web assets
         run: npx vite build
+
+      - name: Verify relative asset paths (BF-02)
+        # Electron 走 file://、Capacitor 走 https://localhost，都要求 dist/index.html 用相对路径。
+        # 一旦有人删掉 vite.config.ts 的 base: './'，这里立刻红，而不是发到手机上白屏。
+        run: |
+          echo "--- dist/index.html head ---"
+          grep -nE '(src|href)="[^"]*assets/' dist/index.html || true
+          if grep -nE '(src|href)="/assets/' dist/index.html; then
+            echo "::error::dist/index.html 里是绝对路径 /assets/...，file:// 下会 404 → 白屏。检查 vite.config.ts 的 base: './'"
+            exit 1
+          fi
+          if ! grep -qE '(src|href)="\./assets/' dist/index.html; then
+            echo "::error::dist/index.html 里找不到 ./assets/ 资源引用（BF-02 验收点）"
+            exit 1
+          fi
+          echo "OK: dist/index.html 使用相对路径"
 
       - name: Setup Java
         uses: actions/setup-java@v4
@@ -33,21 +67,104 @@ jobs:
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
         with:
-          packages: 'platforms;android-34 build-tools;34.0.0'
+          # BF-06: Capacitor 8 的 android-template 里 variables.gradle 是
+          # compileSdkVersion = 36 / targetSdkVersion = 36（AGP 8.13.0、Gradle 8.14.3），
+          # 只装 SDK 34 会在 :capacitor-android:compileReleaseJavaWithJavac 阶段找不到 android.jar。
+          packages: 'platforms;android-36 build-tools;36.0.0'
 
-      - name: Generate Capacitor assets
+      - name: Generate Capacitor android project
         run: |
+          # BF-06: Capacitor 相关依赖已在 package.json 里锁成精确版本（无 ^），
+          # 这里把实际解析到的版本打进日志，出现漂移时能一眼看出。
+          node -e "const fs=require('fs');for (const p of ['@capacitor/cli','@capacitor/core','@capacitor/android','@capacitor/filesystem']) console.log(p, JSON.parse(fs.readFileSync('node_modules/'+p+'/package.json','utf8')).version)"
           npx cap add android
           npx cap sync android
 
+      - name: Inject version into Gradle
+        run: |
+          sed -i "s/versionCode .*/versionCode ${{ steps.ver.outputs.code }}/" android/app/build.gradle
+          sed -i "s/versionName .*/versionName \"${{ steps.ver.outputs.version }}\"/" android/app/build.gradle
+          grep -E 'versionCode|versionName' android/app/build.gradle
+
+      - name: Configure release signing
+        id: signing
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::ANDROID_KEYSTORE_BASE64 not set - falling back to debug signing. Installs signed with the debug key cannot be upgraded in place once you switch to a release key."
+            exit 0
+          fi
+          echo "$KEYSTORE_BASE64" | base64 -d > android/app/release.keystore
+          cat >> android/app/build.gradle <<'EOF'
+
+          // --- FinBook release signing (appended by CI, no manual gradle edits) ---
+          android {
+              signingConfigs {
+                  release {
+                      storeFile file("release.keystore")
+                      storePassword System.getenv("KEYSTORE_PASSWORD")
+                      keyAlias System.getenv("KEY_ALIAS")
+                      keyPassword System.getenv("KEY_PASSWORD")
+                  }
+              }
+              buildTypes {
+                  release {
+                      signingConfig signingConfigs.release
+                  }
+              }
+          }
+          EOF
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+
       - name: Build APK
         working-directory: android
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           chmod +x ./gradlew
-          ./gradlew assembleDebug
+          if [ "${{ steps.signing.outputs.enabled }}" = "true" ]; then
+            ./gradlew assembleRelease --no-daemon
+          else
+            ./gradlew assembleDebug --no-daemon
+          fi
 
-      - name: Upload APK
+      - name: Collect and rename APK
+        id: apk
+        run: |
+          APK=$(find android/app/build/outputs/apk -name '*.apk' | head -n 1)
+          if [ -z "$APK" ]; then echo "No APK produced"; exit 1; fi
+          OUT="FinBook-${{ steps.ver.outputs.version }}.apk"
+          cp "$APK" "$OUT"
+          echo "path=$OUT" >> "$GITHUB_OUTPUT"
+          ls -lh "$OUT"
+          sha256sum "$OUT" | tee "$OUT.sha256"
+
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: FinBook-APK
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          path: |
+            ${{ steps.apk.outputs.path }}
+            ${{ steps.apk.outputs.path }}.sha256
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: FinBook ${{ steps.ver.outputs.version }}
+          tag_name: ${{ github.ref_name }}
+          body: |
+            FinBook ${{ steps.ver.outputs.version }}
+
+            下载下面的 `FinBook-${{ steps.ver.outputs.version }}.apk`，在安卓手机上打开安装即可。
+            校验：`sha256sum FinBook-${{ steps.ver.outputs.version }}.apk`
+          files: |
+            ${{ steps.apk.outputs.path }}
+            ${{ steps.apk.outputs.path }}.sha256
+          draft: false
+          prerelease: false

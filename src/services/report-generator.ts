@@ -1,7 +1,7 @@
 import type { IDatabase } from '@/database'
 import { BalanceCalculator, type SubjectBalance } from './balance-calculator'
 
-interface BalanceSheetItem {
+export interface BalanceSheetItem {
   name: string
   amount: number
   level: number        // 0=group header, 1=L1, 2=L2
@@ -10,7 +10,7 @@ interface BalanceSheetItem {
   indent?: boolean     // true for sub-items that should be indented
 }
 
-interface BalanceSheet {
+export interface BalanceSheet {
   date: string
   assets: BalanceSheetItem[]
   liabilities: BalanceSheetItem[]
@@ -21,10 +21,24 @@ interface BalanceSheet {
   isBalanced: boolean
 }
 
-interface IncomeStatement {
+export interface StatementRow {
+  name: string
+  amount: number
+  level: number
+  category: string
+  code: string
+  expenseType?: string | null
+  /**
+   * true = 纯展示用的 L1 表头（金额是子项合计，**不计入总额**）。
+   * 消费方（Excel 导出 / 页面）据此避免"行相加 ≠ 合计"。
+   */
+  isHeader?: boolean
+}
+
+export interface IncomeStatement {
   period: string
-  incomes: { name: string; amount: number; level: number; category: string }[]
-  expenses: { name: string; amount: number; level: number; category: string; expenseType: string | null }[]
+  incomes: StatementRow[]
+  expenses: (StatementRow & { expenseType: string | null })[]
   totalIncome: number
   totalExpense: number
   netSurplus: number
@@ -32,7 +46,7 @@ interface IncomeStatement {
   variableExpense: number
 }
 
-interface CashFlowStatement {
+export interface CashFlowStatement {
   period: string
   operatingInflows: { name: string; amount: number }[]
   operatingOutflows: { name: string; amount: number }[]
@@ -48,7 +62,24 @@ interface CashFlowStatement {
   closingCash: number
 }
 
-/** Classify a transaction type into cash flow category */
+interface SubjectRow {
+  id: number
+  code: string
+  name: string
+  level: number
+  parentId: number | null
+  subjectType: string
+  expenseType: string | null
+}
+
+/** Round to cents and normalise `-0` to `0` so reports never print "-0". */
+const round2 = (n: number): number => {
+  const v = Math.round(n * 100) / 100
+  return v === 0 ? 0 : v
+}
+const byCode = (a: { code: string }, b: { code: string }): number => a.code.localeCompare(b.code)
+
+/** Fallback classification when a subject has no `cash_flow_category` configured (RG-05). */
 function classifyCashFlow(txType: string): 'operating' | 'investing' | 'financing' | null {
   switch (txType) {
     case 'income':
@@ -70,9 +101,22 @@ function classifyCashFlow(txType: string): 'operating' | 'investing' | 'financin
     case 'valuation_adjust':
     case 'credit_card_spend':
       return null
+    // 期初建账是"存量搬入"，不是任何一类现金流（WP-E 若引入独立 tx_type 'opening'，这里直接吃掉）
+    case 'opening':
+      return null
     default:
       return 'operating'
   }
+}
+
+const TX_TYPE_NAMES: Record<string, string> = {
+  income: '收入', expense: '支出', salary: '工资', transfer: '转账',
+  investment_buy: '投资买入', investment_sell: '投资卖出',
+  loan_receive: '借款收入', loan_repay: '还款支出',
+  asset_purchase: '购置资产', asset_dispose: '资产处置',
+  credit_card_spend: '信用卡消费', credit_card_repay: '信用卡还款',
+  prepaid_amortize: '预付摊提', valuation_adjust: '估值调整',
+  opening: '期初余额',
 }
 
 export class ReportGenerator {
@@ -88,45 +132,50 @@ export class ReportGenerator {
     const date = `${year}-${String(month).padStart(2, '0')}`
 
     // Build subject tree for hierarchical rollup
-    const allSubjects = await this.db.query<{id: number; code: string; name: string; level: number; parentId: number | null; subjectType: string}>(
-      'SELECT id, code, name, level, parent_id, subject_type FROM accounting_subjects'
+    const allSubjects = await this.db.query<SubjectRow>(
+      'SELECT id, code, name, level, parent_id, subject_type, expense_type FROM accounting_subjects'
     )
     const childrenMap = new Map<number, number[]>()
-    const subjectMap = new Map<number, typeof allSubjects[0]>()
     for (const s of allSubjects) {
-      subjectMap.set(s.id, s)
       if (s.parentId) {
         const c = childrenMap.get(s.parentId) || []
         c.push(s.id)
         childrenMap.set(s.parentId, c)
       }
     }
+    const balById = new Map<number, SubjectBalance>()
+    for (const b of balances) balById.set(b.subjectId, b)
 
-    // Get all descendant IDs for a subject (including itself)
-    function getDescendantIds(subjectId: number): number[] {
-      const ids: number[] = [subjectId]
-      const children = childrenMap.get(subjectId)
-      if (children) {
-        for (const cid of children) {
-          ids.push(...getDescendantIds(cid))
-        }
+    // BalanceCalculator folds L3 activity into the L2 parent; undo that fold here so
+    // the tree rollup below never counts an L3 twice.
+    const ownCache = new Map<number, number>()
+    function ownBalance(subjectId: number): number {
+      const cached = ownCache.get(subjectId)
+      if (cached !== undefined) return cached
+      const b = balById.get(subjectId)
+      let v = b ? b.closingBalance : 0
+      for (const childId of childrenMap.get(subjectId) || []) {
+        const child = balById.get(childId)
+        if (child && child.level === 3) v -= child.closingBalance
       }
-      return ids
+      ownCache.set(subjectId, v)
+      return v
     }
 
-    // Calculate rolled-up closing balance for an L1 subject
+    const rollupCache = new Map<number, number>()
     function getRolledUpBalance(subjectId: number): number {
-      const descIds = getDescendantIds(subjectId)
-      let total = 0
-      for (const bal of balances) {
-        if (descIds.includes(bal.subjectId)) {
-          total += bal.closingBalance
-        }
+      const cached = rollupCache.get(subjectId)
+      if (cached !== undefined) return cached
+      let total = ownBalance(subjectId)
+      for (const childId of childrenMap.get(subjectId) || []) {
+        total += getRolledUpBalance(childId)
       }
-      return Math.round(total * 100) / 100
+      const v = round2(total)
+      rollupCache.set(subjectId, v)
+      return v
     }
 
-    const mapSubject = (b: typeof allSubjects[0], overrides?: Partial<BalanceSheetItem>): BalanceSheetItem => ({
+    const mapSubject = (b: SubjectRow, overrides?: Partial<BalanceSheetItem>): BalanceSheetItem => ({
       name: b.name,
       amount: getRolledUpBalance(b.id),
       level: b.level,
@@ -142,29 +191,46 @@ export class ReportGenerator {
       return { ...b, indent: true }
     }
 
+    /** L2 detail rows of an L1 subject; falls back to the L1 row itself when it has no children. */
+    function detailRows(l1: SubjectRow): BalanceSheetItem[] {
+      const children = (childrenMap.get(l1.id) || [])
+        .map(id => allSubjects.find(s => s.id === id)!)
+        .filter(Boolean)
+        .sort(byCode)
+      if (children.length === 0) {
+        return getRolledUpBalance(l1.id) === 0 ? [] : [indentItem(mapSubject(l1))]
+      }
+      return children.map(c => indentItem(mapSubject(c)))
+    }
+
     // Assets — grouped structure per spec Section 3
-    const assetL1s = allSubjects.filter(s => s.subjectType === 'asset' && s.level === 1 && !s.code.startsWith('151'))
-    const currentAssetCodes = ['10100','10200','10300','11100','14100','14200']
+    const assetL1s = allSubjects
+      .filter(s => s.subjectType === 'asset' && s.level === 1 && !s.code.startsWith('151'))
+      .sort(byCode)
+    const currentAssetCodes = ['10100', '10200', '10300', '11100', '14100', '14200']
     const investAssetCodes = ['12100']
     const fixedAssetCodes = ['13100']
+    const knownAssetCodes = [...currentAssetCodes, ...investAssetCodes, ...fixedAssetCodes]
 
     const currentAssets = assetL1s.filter(s => currentAssetCodes.includes(s.code)).map(s => indentItem(mapSubject(s)))
     const investAssets = assetL1s.filter(s => investAssetCodes.includes(s.code)).map(s => indentItem(mapSubject(s)))
-    const fixedOriginals = assetL1s.filter(s => fixedAssetCodes.includes(s.code))
-    // Expand fixed assets to L2 detail
-    const fixedDetail: BalanceSheetItem[] = []
-    for (const l1 of fixedOriginals) {
-      const l2s = allSubjects.filter(s => s.parentId === l1.id)
-      for (const l2 of l2s) {
-        fixedDetail.push(indentItem(mapSubject(l2)))
-      }
-    }
-    const depSubjects = allSubjects.filter(s => s.code.startsWith('151') && s.level === 2)
-    const depDetail = depSubjects.map(s => indentItem(mapSubject(s)))
+    const otherAssets = assetL1s
+      .filter(s => !knownAssetCodes.includes(s.code))
+      .map(s => indentItem(mapSubject(s)))
 
-    const fixedOriginTotal = fixedOriginals.reduce((s, a) => s + getRolledUpBalance(a.id), 0)
-    const depTotal = depSubjects.reduce((s, a) => s + getRolledUpBalance(a.id), 0)
-    const fixedAssetNet = Math.round((fixedOriginTotal - depTotal) * 100) / 100
+    // Fixed assets — 原值明细 / 累计折旧明细 / 净值（只把净值计入合计，RG-01）
+    const fixedOriginals = assetL1s.filter(s => fixedAssetCodes.includes(s.code))
+    const fixedDetail: BalanceSheetItem[] = fixedOriginals.flatMap(detailRows)
+
+    const depL1s = allSubjects
+      .filter(s => s.code.startsWith('151') && s.level === 1)
+      .sort(byCode)
+    const depDetail: BalanceSheetItem[] = depL1s.flatMap(detailRows)
+
+    const fixedOriginTotal = round2(fixedOriginals.reduce((s, a) => s + getRolledUpBalance(a.id), 0))
+    // 累计折旧 sits on asset-type subjects as a credit balance ⇒ negative; take abs before subtracting.
+    const depTotal = round2(Math.abs(depL1s.reduce((s, a) => s + getRolledUpBalance(a.id), 0)))
+    const fixedAssetNet = round2(fixedOriginTotal - depTotal)
 
     const assets: BalanceSheetItem[] = [
       groupHeader('流动资产'),
@@ -177,13 +243,21 @@ export class ReportGenerator {
       ...depDetail,
       { name: '固定资产（净值）', amount: fixedAssetNet, level: 1 },
     ]
+    if (otherAssets.length > 0) {
+      assets.push(groupHeader('其他资产'), ...otherAssets)
+    }
 
     // Liabilities — grouped
-    const liabilityL1s = allSubjects.filter(s => s.subjectType === 'liability' && s.level === 1)
-    const shortTermCodes = ['20100','20200','21100']
+    const liabilityL1s = allSubjects
+      .filter(s => s.subjectType === 'liability' && s.level === 1)
+      .sort(byCode)
+    const shortTermCodes = ['20100', '20200', '21100']
     const longTermCodes = ['22100']
     const shortTerm = liabilityL1s.filter(s => shortTermCodes.includes(s.code)).map(s => indentItem(mapSubject(s)))
     const longTerm = liabilityL1s.filter(s => longTermCodes.includes(s.code)).map(s => indentItem(mapSubject(s)))
+    const otherLiabilities = liabilityL1s
+      .filter(s => !shortTermCodes.includes(s.code) && !longTermCodes.includes(s.code))
+      .map(s => indentItem(mapSubject(s)))
 
     const liabilities: BalanceSheetItem[] = [
       groupHeader('流动负债'),
@@ -191,110 +265,176 @@ export class ReportGenerator {
       groupHeader('长期负债'),
       ...longTerm,
     ]
+    if (otherLiabilities.length > 0) {
+      liabilities.push(groupHeader('其他负债'), ...otherLiabilities)
+    }
 
     // Equity
-    const equity = allSubjects
+    const equity: BalanceSheetItem[] = allSubjects
       .filter(s => s.subjectType === 'equity' && s.level === 1)
+      .sort(byCode)
       .map(s => mapSubject(s))
 
-    const incomeBal = balances.filter(b => b.subjectType === 'income').reduce((s, b) => s + b.closingBalance, 0)
-    const expenseBal = balances.filter(b => b.subjectType === 'expense').reduce((s, b) => s + b.closingBalance, 0)
-    const currentSurplus = incomeBal - expenseBal
+    const incomeTotal = round2(allSubjects
+      .filter(s => s.subjectType === 'income' && s.level === 1)
+      .reduce((sum, s) => sum + getRolledUpBalance(s.id), 0))
+    const expenseTotal = round2(allSubjects
+      .filter(s => s.subjectType === 'expense' && s.level === 1)
+      .reduce((sum, s) => sum + getRolledUpBalance(s.id), 0))
+    const currentSurplus = round2(incomeTotal - expenseTotal)
 
     const surplusIdx = equity.findIndex(e => e.name === '本期结余')
     if (surplusIdx >= 0) {
-      equity[surplusIdx].amount = Math.round(currentSurplus * 100) / 100
+      equity[surplusIdx].amount = currentSurplus
     } else {
-      equity.push({ name: '本期结余', amount: Math.round(currentSurplus * 100) / 100, level: 1 })
+      equity.push({ name: '本期结余', amount: currentSurplus, level: 1 })
     }
 
-    const nonGroupAssets = assets.filter(a => !a.isGroup)
-    const totalAssets = nonGroupAssets.reduce((s, a) => s + a.amount, 0)
-    const totalLiabilities = liabilities.filter(l => !l.isGroup).reduce((s, l) => s + l.amount, 0)
-    const totalEquity = equity.reduce((s, e) => s + e.amount, 0)
+    // 合计只累加 L1 层次的项目，固定资产只算净值一次（明细行仅供展示）
+    const totalAssets = round2(
+      currentAssets.reduce((s, a) => s + a.amount, 0)
+      + investAssets.reduce((s, a) => s + a.amount, 0)
+      + otherAssets.reduce((s, a) => s + a.amount, 0)
+      + fixedAssetNet
+    )
+    const totalLiabilities = round2(
+      shortTerm.reduce((s, l) => s + l.amount, 0)
+      + longTerm.reduce((s, l) => s + l.amount, 0)
+      + otherLiabilities.reduce((s, l) => s + l.amount, 0)
+    )
+    const totalEquity = round2(equity.reduce((s, e) => s + e.amount, 0))
 
     return {
       date,
       assets, liabilities, equity,
-      totalAssets: Math.round(totalAssets * 100) / 100,
-      totalLiabilities: Math.round(totalLiabilities * 100) / 100,
-      totalEquity: Math.round(totalEquity * 100) / 100,
+      totalAssets,
+      totalLiabilities,
+      totalEquity,
       isBalanced: Math.abs(totalAssets - totalLiabilities - totalEquity) < 0.01,
     }
   }
 
   // --- 利润表 ---
   async generateIncomeStatement(year: number, month: number): Promise<IncomeStatement> {
-    const balances = await this.calculator.calculate(year, month)
+    // Period activity only — opening balances must not leak into the P&L (RG-02)
+    const balances = await this.calculator.calculate(year, month, false)
     const period = `${year}-${String(month).padStart(2, '0')}`
 
-    // BalanceCalculator already rolls up L3→L2, so L2 closingBalance includes L3 children.
-    // Only use L2-level balances to avoid double-counting.
-    const l2Balances = balances.filter(b => b.level === 2)
-    const l1Balances = new Map<number, number>() // L1 → total from L2 children
-
-    // Get subject hierarchy for display
-    const allSubjects = await this.db.query<{ id: number; code: string; name: string; level: number; parentId: number | null; subjectType: string; expenseType: string | null }>(
+    const allSubjects = await this.db.query<SubjectRow>(
       'SELECT id, code, name, level, parent_id, subject_type, expense_type FROM accounting_subjects WHERE is_active = 1'
     )
-
-    const l1Info = new Map<number, { name: string; code: string }>()
+    const byId = new Map<number, SubjectRow>()
+    const childrenMap = new Map<number, number[]>()
     for (const s of allSubjects) {
-      if (s.level === 1) l1Info.set(s.id, { name: s.name, code: s.code })
+      byId.set(s.id, s)
+      if (s.parentId) {
+        const c = childrenMap.get(s.parentId) || []
+        c.push(s.id)
+        childrenMap.set(s.parentId, c)
+      }
+    }
+    const balById = new Map<number, SubjectBalance>()
+    for (const b of balances) balById.set(b.subjectId, b)
+
+    const periodAmount = (subjectId: number, type: string): number => {
+      const b = balById.get(subjectId)
+      if (!b) return 0
+      // Income: credit − debit. Expense: debit − credit. (both positive when normal)
+      return type === 'income' ? b.creditAmount - b.debitAmount : b.debitAmount - b.creditAmount
     }
 
-    const incomes: { name: string; amount: number; level: number; category: string; code: string }[] = []
-    const expenses: { name: string; amount: number; level: number; category: string; code: string; expenseType: string | null }[] = []
+    const l1s = allSubjects
+      .filter(s => (s.subjectType === 'income' || s.subjectType === 'expense') && s.level === 1)
+      .sort(byCode)
 
+    const incomes: StatementRow[] = []
+    const expenses: (StatementRow & { expenseType: string | null })[] = []
     let totalIncome = 0
     let totalExpense = 0
     let fixedExpense = 0
 
-    for (const b of l2Balances) {
-      if (b.subjectType !== 'income' && b.subjectType !== 'expense') continue
-      const amt = Math.round(b.closingBalance * 100) / 100
-      const l1Id = b.parentId
-      if (l1Id) {
-        l1Balances.set(l1Id, (l1Balances.get(l1Id) || 0) + amt)
+    for (const l1 of l1s) {
+      const children = (childrenMap.get(l1.id) || [])
+        .map(id => byId.get(id)!)
+        .filter(s => s && s.level >= 2)
+        .sort(byCode)
+      const isIncome = l1.subjectType === 'income'
+
+      // L1 own activity (normally 0 — entries are booked on L2/L3)
+      let l1Total = periodAmount(l1.id, l1.subjectType)
+
+      // L3 amounts are already folded into their L2 parent by BalanceCalculator
+      const detailSubjects = children.filter(c => c.level === 2)
+      const hasDetail = detailSubjects.length > 0
+
+      for (const child of detailSubjects) {
+        const amt = round2(periodAmount(child.id, l1.subjectType))
+        l1Total += amt
+        const row: StatementRow = {
+          name: child.name, amount: amt, level: 2,
+          category: child.code.substring(0, 3), code: child.code,
+          expenseType: child.expenseType,
+        }
+        if (isIncome) {
+          totalIncome += amt
+          incomes.push(row)
+        } else {
+          totalExpense += amt
+          if (child.expenseType === 'fixed') fixedExpense += amt
+          expenses.push({ ...row, expenseType: child.expenseType })
+        }
       }
 
-      // Sum totals from L2 only (L3 already rolled up by BalanceCalculator)
-      if (b.subjectType === 'income') {
-        totalIncome += amt
-        incomes.push({ name: b.subjectName, amount: amt, level: 2, category: b.subjectCode.substring(0, 3), code: b.subjectCode })
+      l1Total = round2(l1Total)
+
+      // L1 header: display only, unless the L1 has no L2 children (then it carries the amounts)
+      if (hasDetail) {
+        const header: StatementRow = {
+          name: l1.name, amount: l1Total, level: 1,
+          category: l1.code, code: l1.code,
+          expenseType: l1.expenseType,
+          isHeader: true,   // 纯展示：金额=子项合计，不计入 totalIncome/totalExpense
+        }
+        if (isIncome) {
+          incomes.push(header)
+        } else {
+          expenses.push({ ...header, expenseType: l1.expenseType })
+        }
       } else {
-        totalExpense += amt
-        if (b.expenseType === 'fixed') fixedExpense += amt
-        expenses.push({ name: b.subjectName, amount: amt, level: 2, category: b.subjectCode.substring(0, 3), code: b.subjectCode, expenseType: b.expenseType })
+        const row: StatementRow = {
+          name: l1.name, amount: l1Total, level: 1,
+          category: l1.code, code: l1.code,
+          expenseType: l1.expenseType,
+          isHeader: false,
+        }
+        if (isIncome) {
+          totalIncome += l1Total
+          incomes.push(row)
+        } else {
+          totalExpense += l1Total
+          if (l1.expenseType === 'fixed') fixedExpense += l1Total
+          expenses.push({ ...row, expenseType: l1.expenseType })
+        }
       }
     }
 
-    // Add L1 headers (for display only, not included in totals)
-    for (const [l1Id, l1Amt] of l1Balances) {
-      const l1 = l1Info.get(l1Id)
-      if (!l1) continue
-      const item = { name: l1.name, amount: Math.round(l1Amt * 100) / 100, level: 1, category: l1.code, code: l1.code }
-      // Insert before the first L2 child of this L1
-      const stype = allSubjects.find(s => s.level === 2 && s.parentId === l1Id)?.subjectType
-      if (stype === 'income') {
-        incomes.unshift(item)
-      } else if (stype === 'expense') {
-        expenses.unshift(item)
-      }
-    }
+    // RG-06: order by code, header immediately before its own children
+    incomes.sort((a, b) => a.code.localeCompare(b.code) || a.level - b.level)
+    expenses.sort((a, b) => a.code.localeCompare(b.code) || a.level - b.level)
 
-    totalIncome = Math.round(totalIncome * 100) / 100
-    totalExpense = Math.round(totalExpense * 100) / 100
-    const variableExpense = totalExpense - Math.round(fixedExpense * 100) / 100
+    totalIncome = round2(totalIncome)
+    totalExpense = round2(totalExpense)
+    fixedExpense = round2(fixedExpense)
+    const variableExpense = round2(totalExpense - fixedExpense)
 
     return {
       period,
       incomes, expenses,
       totalIncome,
       totalExpense,
-      netSurplus: Math.round((totalIncome - totalExpense) * 100) / 100,
-      fixedExpense: Math.round(fixedExpense * 100) / 100,
-      variableExpense: Math.round(variableExpense * 100) / 100,
+      netSurplus: round2(totalIncome - totalExpense),
+      fixedExpense,
+      variableExpense,
     }
   }
 
@@ -319,19 +459,45 @@ export class ReportGenerator {
         netIncrease: 0, openingCash: 0, closingCash: 0 }
     }
 
-    // Get all journal entries for cash accounts in the period
+    // Get all journal entries for cash accounts in the period (soft-deleted transactions excluded, RG-03)
     const placeholders = cashAccountIds.map(() => '?').join(',')
-    interface EntryRow { id: number; accountId: number; subjectId: number; direction: string; amount: number; entryDate: string; cashFlowCategory: string | null; txType: string }
+    interface EntryRow {
+      id: number; accountId: number | null; subjectId: number; direction: string;
+      amount: number; entryDate: string; cashFlowCategory: string | null;
+      txType: string; transactionId: number
+    }
     const entries = await this.db.query<EntryRow>(
-      `SELECT je.id, je.account_id, je.subject_id, je.direction, je.amount, je.entry_date, s.cash_flow_category, t.tx_type
+      `SELECT je.id, je.account_id, je.subject_id, je.direction, je.amount, je.entry_date,
+              s.cash_flow_category, t.tx_type, je.transaction_id
        FROM journal_entries je
        JOIN accounting_subjects s ON je.subject_id = s.id
        JOIN transactions t ON je.transaction_id = t.id
        WHERE je.account_id IN (${placeholders})
+         AND t.is_deleted = 0
          AND je.entry_date >= ? AND je.entry_date < ?
        ORDER BY je.entry_date`,
       [...cashAccountIds, periodStart, periodEnd]
     )
+
+    // RG-05: prefer the category configured on the subject of the *non-cash* leg.
+    interface CategoryRow { transactionId: number; cashFlowCategory: string | null }
+    const categoryRows = await this.db.query<CategoryRow>(
+      `SELECT je.transaction_id, s.cash_flow_category
+       FROM journal_entries je
+       JOIN accounting_subjects s ON je.subject_id = s.id
+       JOIN transactions t ON je.transaction_id = t.id
+       WHERE t.is_deleted = 0
+         AND je.entry_date >= ? AND je.entry_date < ?
+         AND s.cash_flow_category IS NOT NULL
+         AND (je.account_id IS NULL OR je.account_id NOT IN (${placeholders}))`,
+      [periodStart, periodEnd, ...cashAccountIds]
+    )
+    const categoryByTx = new Map<number, 'operating' | 'investing' | 'financing'>()
+    for (const row of categoryRows) {
+      const txId = Number(row.transactionId)
+      const cat = row.cashFlowCategory as 'operating' | 'investing' | 'financing' | null
+      if (cat && !categoryByTx.has(txId)) categoryByTx.set(txId, cat)
+    }
 
     const operatingIn: { name: string; amount: number }[] = []
     const operatingOut: { name: string; amount: number }[] = []
@@ -341,18 +507,11 @@ export class ReportGenerator {
     const financingOut: { name: string; amount: number }[] = []
 
     for (const e of entries) {
-      const cfCat = classifyCashFlow(e.txType)
+      // Subject config wins; txType is only the fallback
+      const cfCat = categoryByTx.get(Number(e.transactionId)) ?? classifyCashFlow(e.txType)
       if (!cfCat) continue // skip transfers, valuation, credit_card_spend
 
-      const txTypeNames: Record<string, string> = {
-        income: '收入', expense: '支出', salary: '工资', transfer: '转账',
-        investment_buy: '投资买入', investment_sell: '投资卖出',
-        loan_receive: '借款收入', loan_repay: '还款支出',
-        asset_purchase: '购置资产', asset_dispose: '资产处置',
-        credit_card_spend: '信用卡消费', credit_card_repay: '信用卡还款',
-        prepaid_amortize: '预付摊提', valuation_adjust: '估值调整'
-      }
-      const item = { name: txTypeNames[e.txType] || e.txType, amount: e.amount }
+      const item = { name: TX_TYPE_NAMES[e.txType] || e.txType, amount: e.amount }
       const isInflow = e.direction === 'debit' // cash increases on debit
 
       if (cfCat === 'operating') {
@@ -367,14 +526,14 @@ export class ReportGenerator {
       }
     }
 
-    const operatingNet = this.sum(operatingIn) - this.sum(operatingOut)
-    const investingNet = this.sum(investingIn) - this.sum(investingOut)
-    const financingNet = this.sum(financingIn) - this.sum(financingOut)
-    const netIncrease = operatingNet + investingNet + financingNet
+    const operatingNet = round2(this.sum(operatingIn) - this.sum(operatingOut))
+    const investingNet = round2(this.sum(investingIn) - this.sum(investingOut))
+    const financingNet = round2(this.sum(financingIn) - this.sum(financingOut))
+    const netIncrease = round2(operatingNet + investingNet + financingNet)
 
     // Opening and closing cash balances
     const openingCash = await this.getCashBalance(cashAccountIds, periodStart)
-    const closingCash = openingCash + netIncrease
+    const closingCash = round2(openingCash + netIncrease)
 
     return { period,
       operatingInflows: operatingIn, operatingOutflows: operatingOut, operatingNet,
@@ -385,17 +544,20 @@ export class ReportGenerator {
   }
 
   private sum(items: { amount: number }[]): number {
-    return Math.round(items.reduce((s, i) => s + i.amount, 0) * 100) / 100
+    return round2(items.reduce((s, i) => s + i.amount, 0))
   }
 
   private async getCashBalance(accountIds: number[], beforeDate: string): Promise<number> {
     const placeholders = accountIds.map(() => '?').join(',')
-    const result = await this.db.queryOne<{bal: number | null}>(
-      `SELECT SUM(CASE WHEN direction = 'debit' THEN amount ELSE -amount END) as bal
-       FROM journal_entries
-       WHERE account_id IN (${placeholders}) AND entry_date < ?`,
+    const result = await this.db.queryOne<{ bal: number | null }>(
+      `SELECT SUM(CASE WHEN je.direction = 'debit' THEN je.amount ELSE -je.amount END) as bal
+       FROM journal_entries je
+       JOIN transactions t ON t.id = je.transaction_id
+       WHERE t.is_deleted = 0
+         AND je.account_id IN (${placeholders})
+         AND je.entry_date < ?`,
       [...accountIds, beforeDate]
     )
-    return result?.bal ?? 0
+    return round2(result?.bal ?? 0)
   }
 }

@@ -118,50 +118,75 @@ export const PRESET_SUBJECTS: SubjectSeed[] = [
   { code: '59901', name: '其他', level: 2, parentCode: '59900', subjectType: 'expense', expenseType: 'variable', cashFlowCategory: 'operating', sortOrder: 95 },
 ]
 
+/** 预置指标（spec Section 5） */
+export const PRESET_INDICATORS = [
+  { name: '资产负债率',       formula: 'SUM(2) / SUM(1)',              decimals: 1 },
+  { name: '流动比率',         formula: '(SUM(101) + SUM(102) + SUM(103) + SUM(111)) / (SUM(201) + SUM(202) + SUM(211))', decimals: 2 },
+  { name: '月结余率',         formula: '(TOTAL_INCOME - TOTAL_EXPENSE) / TOTAL_INCOME', decimals: 1 },
+  { name: '恩格尔系数',       formula: 'SUM(50201) / TOTAL_EXPENSE',   decimals: 1 },
+  { name: '固定支出占比',     formula: '(SUM(501) + SUM(502) + SUM(507) + SUM(508)) / TOTAL_EXPENSE', decimals: 1 },
+  { name: '弹性支出占比',     formula: '(SUM(503) + SUM(504) + SUM(506) + SUM(599)) / TOTAL_EXPENSE', decimals: 1 },
+  { name: '投资回报率',       formula: 'SUM(40201) / SUM(121)',        decimals: 2 },
+  { name: '财务自由度',       formula: 'SUM(402) / TOTAL_EXPENSE',     decimals: 2 },
+  { name: '净资产增长率',     formula: 'NET_ASSET / (NET_ASSET + 1)',  decimals: 2 },
+  { name: '总资产增长率',     formula: 'SUM(1) / (SUM(1) + 1)',        decimals: 2 },
+]
+
+/**
+ * 预置科目（幂等）。
+ *
+ * DB-07：旧实现有两个毛病
+ *   1. 每次启动都无条件跑一遍（依赖 SCHEMA_SQL 全量重跑）；
+ *   2. 一旦有行就 return，后续版本新增的预置科目永远进不来。
+ * 现在的契约：
+ *   - **只在科目表为空（全新库）时写入**。seed 现在跑在 runMigrations 的事务里，
+ *     中途失败会整段回滚，所以"空表"就是"从未成功 seed 过"的可靠判据。
+ *   - 写入用 `INSERT OR IGNORE`（code 是 UNIQUE）：即便并发/重入也不会产生重复行。
+ *   - **不会复活用户删掉的预置科目**，也不会覆盖用户改过的名字/排序/is_active ——
+ *     这是 DB-07 里"确认不会覆盖用户改动"的关键一条。
+ */
 export async function seedDatabase(db: IDatabase): Promise<void> {
-  const count = await db.queryOne<{cnt: number}>('SELECT COUNT(*) as cnt FROM accounting_subjects')
-  if (count && count.cnt > 0) return // already seeded
+  const count = await db.queryOne<{ cnt: number }>(
+    'SELECT COUNT(*) AS cnt FROM accounting_subjects'
+  )
+  if (!count || Number(count.cnt) === 0) {
+    const codeToId = new Map<string, number>()
 
-  let prevId = 0
-  const codeToId = new Map<string, number>()
+    for (const s of PRESET_SUBJECTS) {
+      const parentId = s.parentCode ? codeToId.get(s.parentCode) ?? null : null
+      await db.execute(
+        `INSERT OR IGNORE INTO accounting_subjects (code, name, level, parent_id, subject_type, expense_type, cash_flow_category, is_system, sort_order)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+        [s.code, s.name, s.level, parentId,
+         s.subjectType, s.expenseType ?? null, s.cashFlowCategory ?? null, s.sortOrder]
+      )
 
-  for (const s of PRESET_SUBJECTS) {
-    const id = await db.insert(
-      `INSERT INTO accounting_subjects (code, name, level, parent_id, subject_type, expense_type, cash_flow_category, is_system, sort_order)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)`,
-      [s.code, s.name, s.level, s.parentCode ? codeToId.get(s.parentCode) ?? null : null,
-       s.subjectType, s.expenseType ?? null, s.cashFlowCategory ?? null, s.sortOrder]
-    )
-    codeToId.set(s.code, id)
-    prevId = id
+      const row = await db.queryOne<{ id: number }>(
+        'SELECT id FROM accounting_subjects WHERE code = ?',
+        [s.code]
+      )
+      if (row) codeToId.set(s.code, Number(row.id))
+    }
   }
 
   await seedIndicators(db)
 }
 
-/** Pre-seed built-in financial indicators (Section 5 of spec) */
+/**
+ * 预置内置财务指标（幂等，按 name 判重）。
+ * 已存在的指标不动（用户可以改公式、改小数位），只补缺。
+ */
 export async function seedIndicators(db: IDatabase): Promise<void> {
-  const count = await db.queryOne<{cnt: number}>('SELECT COUNT(*) as cnt FROM user_indicators')
-  if (count && count.cnt > 0) return
+  const existing = await db.query<{ name: string }>('SELECT name FROM user_indicators')
+  const seen = new Set(existing.map(r => String(r.name)))
 
-  const indicators = [
-    { name: '资产负债率',       formula: 'SUM(2) / SUM(1)',              decimals: 1 },
-    { name: '流动比率',         formula: '(SUM(101) + SUM(102) + SUM(103) + SUM(111)) / (SUM(201) + SUM(202) + SUM(211))', decimals: 2 },
-    { name: '月结余率',         formula: '(TOTAL_INCOME - TOTAL_EXPENSE) / TOTAL_INCOME', decimals: 1 },
-    { name: '恩格尔系数',       formula: 'SUM(50201) / TOTAL_EXPENSE',   decimals: 1 },
-    { name: '固定支出占比',     formula: '(SUM(501) + SUM(502) + SUM(507) + SUM(508)) / TOTAL_EXPENSE', decimals: 1 },
-    { name: '弹性支出占比',     formula: '(SUM(503) + SUM(504) + SUM(506) + SUM(599)) / TOTAL_EXPENSE', decimals: 1 },
-    { name: '投资回报率',       formula: 'SUM(40201) / SUM(121)',        decimals: 2 },
-    { name: '财务自由度',       formula: 'SUM(402) / TOTAL_EXPENSE',     decimals: 2 },
-    { name: '净资产增长率',     formula: 'NET_ASSET / (NET_ASSET + 1)',  decimals: 2 },
-    { name: '总资产增长率',     formula: 'SUM(1) / (SUM(1) + 1)',        decimals: 2 },
-  ]
-
-  for (const ind of indicators) {
-    await db.insert(
-      `INSERT INTO user_indicators (name, formula, decimal_places, is_active)
+  for (const ind of PRESET_INDICATORS) {
+    if (seen.has(ind.name)) continue
+    await db.execute(
+      `INSERT OR IGNORE INTO user_indicators (name, formula, decimal_places, is_active)
        VALUES (?, ?, ?, 1)`,
       [ind.name, ind.formula, ind.decimals]
     )
+    seen.add(ind.name)
   }
 }

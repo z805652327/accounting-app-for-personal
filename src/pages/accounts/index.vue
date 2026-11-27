@@ -77,7 +77,7 @@
       </el-form>
       <template #footer>
         <el-button @click="showAdd = false">取消</el-button>
-        <el-button type="primary" @click="addAccount">确认添加</el-button>
+        <el-button type="primary" @click="addAccount" :loading="saving" :disabled="saving">确认添加</el-button>
       </template>
     </el-dialog>
   </div>
@@ -95,10 +95,36 @@ const accountStore = useAccountStore()
 const subjectStore = useSubjectStore()
 
 const showAdd = ref(false)
-const typeIndex = ref(0)
+const typeIndex = ref(1)
 const subjectIndex = ref(0)
+const saving = ref(false)
+
+function blankAcc() {
+  return {
+    name: '',
+    accountType: 'checking' as AccountType,
+    subjectId: 0,
+    bankName: '',
+    cardLastFour: '',
+    notes: '',
+    initialBalance: '' as string | number,
+    originalValue: '',
+    residualValue: '',
+    usefulMonths: '',
+  }
+}
+
+// UI-13: 每次打开弹窗都重置，避免带上次填过的账户数据
+function resetForm() {
+  newAcc.value = blankAcc()
+  // accountTypes[1] === 'checking'，与 blankAcc() 的默认 accountType 保持一致
+  typeIndex.value = 1
+  subjectIndex.value = 0
+}
 
 function openAddPopup() {
+  if (saving.value) return
+  resetForm()
   autoSelectSubject()
   showAdd.value = true
 }
@@ -121,18 +147,7 @@ const typeSubjectCode: Record<string, string> = {
   credit_card: '20100', payable: '20200', loan: '21100',
 }
 
-const newAcc = ref({
-  name: '',
-  accountType: 'checking' as AccountType,
-  subjectId: 0,
-  bankName: '',
-  cardLastFour: '',
-  notes: '',
-  initialBalance: '' as string | number,
-  originalValue: '',
-  residualValue: '',
-  usefulMonths: '',
-})
+const newAcc = ref(blankAcc())
 
 const isBankType = computed(() => ['checking', 'fixed_deposit', 'credit_card'].includes(newAcc.value.accountType))
 
@@ -190,6 +205,13 @@ function onSubjectChange(val: number) {
 }
 
 async function addAccount() {
+  // UI-13: 提交锁，双击不会建出两个账户
+  if (saving.value) return
+  if (!newAcc.value.name.trim()) {
+    uni.showToast({ title: '请填写账户名称', icon: 'none' })
+    return
+  }
+  saving.value = true
   try {
     const bal = newAcc.value.initialBalance
     const accountId = await accountStore.create({
@@ -232,10 +254,13 @@ async function addAccount() {
       }
     }
     showAdd.value = false
+    resetForm()
     uni.showToast({ title: '添加成功', icon: 'success' })
   } catch (e: any) {
     console.error('添加账户失败:', e)
     uni.showToast({ title: '添加失败: ' + (e.message || '未知错误'), icon: 'none' })
+  } finally {
+    saving.value = false
   }
 }
 
@@ -243,8 +268,8 @@ function viewDetail(acc: any) {
   uni.navigateTo({ url: `/pages/accounts/detail?id=${acc.id}` })
 }
 
-onShow(() => {
-  accountStore.load()
+onShow(async () => {
+  await Promise.all([accountStore.load(), subjectStore.load()])
 })
 </script>
 

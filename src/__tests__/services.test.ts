@@ -12,6 +12,7 @@ describe('AmortizationService', () => {
   let svc: AmortizationService
   let resolve: SubjectResolver
   let dummyTxId: number
+  let prepaidAccountId: number
 
   beforeEach(async () => {
     db = new TestDatabase()
@@ -19,6 +20,13 @@ describe('AmortizationService', () => {
     svc = new AmortizationService(db)
     resolve = new SubjectResolver(db)
     await resolve.preload()
+
+    // §1/v2 语义：amortization_schedules.l3_subject_id 是 accounts.id（不是科目 id）
+    const repo = new AccountRepository(db)
+    prepaidAccountId = await repo.create({
+      name: '预付年费', subjectCode: '14100901',
+      accountType: 'prepaid', subjectId: await resolve.id('14100'),
+    })
 
     // Create a dummy transaction for FK reference
     const expenseSub = await resolve.id('50101')
@@ -32,9 +40,8 @@ describe('AmortizationService', () => {
   afterEach(async () => await db.close())
 
   it('should create an amortization schedule', async () => {
-    const expenseSub = await resolve.id('50101')
     const id = await svc.create({
-      transactionId: dummyTxId, l3SubjectId: expenseSub,
+      transactionId: dummyTxId, l3SubjectId: prepaidAccountId,
       totalAmount: 4000, periods: 2, amountPerPeriod: 2000,
       startDate: '2026-05-01',
     })
@@ -42,9 +49,8 @@ describe('AmortizationService', () => {
   })
 
   it('should find all active schedules', async () => {
-    const expenseSub = await resolve.id('50101')
     await svc.create({
-      transactionId: dummyTxId, l3SubjectId: expenseSub,
+      transactionId: dummyTxId, l3SubjectId: prepaidAccountId,
       totalAmount: 4000, periods: 2, amountPerPeriod: 2000,
       startDate: '2026-05-01',
     })
@@ -53,10 +59,9 @@ describe('AmortizationService', () => {
   })
 
   it('should generate pending amortization items for elapsed periods', async () => {
-    const expenseSub = await resolve.id('50101')
     const startDate = '2026-01-01'
     await svc.create({
-      transactionId: dummyTxId, l3SubjectId: expenseSub,
+      transactionId: dummyTxId, l3SubjectId: prepaidAccountId,
       totalAmount: 6000, periods: 3, amountPerPeriod: 2000,
       startDate,
     })
@@ -65,13 +70,14 @@ describe('AmortizationService', () => {
     expect(amorItems.length).toBeGreaterThan(0)
     for (const item of amorItems) {
       expect(item.amount).toBe(2000)
+      // DP-05: dueDate 必须 10 字符
+      expect(item.dueDate).toMatch(/^\d{4}-\d{2}-\d{2}$/)
     }
   })
 
-  it('should execute pending and create journal entries', async () => {
-    const expenseSub = await resolve.id('50101')
+  it('should execute pending and create balanced journal entries on the real expense subject', async () => {
     const id = await svc.create({
-      transactionId: dummyTxId, l3SubjectId: expenseSub,
+      transactionId: dummyTxId, l3SubjectId: prepaidAccountId,
       totalAmount: 2000, periods: 1, amountPerPeriod: 2000,
       startDate: '2026-05-01',
     })
@@ -82,17 +88,32 @@ describe('AmortizationService', () => {
       dueDate: '2026-05-15', isDone: false, createdAt: '2026-05-15',
     })
 
-    const entries = await db.query(
+    const entries = await db.query<any>(
       'SELECT * FROM journal_entries WHERE entry_date = ?', ['2026-05-15']
     )
     expect(entries.length).toBe(2)
     expect(entries.map((e: any) => e.direction).sort()).toEqual(['credit', 'debit'])
+
+    // DP-06: 借方落在 50702（费用摊销），而不是拿账户 id 当科目 id 去查 50101
+    const amortExpenseId = await resolve.id('50702')
+    const debit = entries.find((e: any) => e.direction === 'debit')!
+    const credit = entries.find((e: any) => e.direction === 'credit')!
+    expect(debit.subjectId).toBe(amortExpenseId)
+    expect(credit.subjectId).toBe(await resolve.id('14100'))
+    // 归集账户（l3 = 账户 id）两边都带
+    expect(debit.l3SubjectId).toBe(prepaidAccountId)
+    expect(credit.l3SubjectId).toBe(prepaidAccountId)
+    // 借贷相等
+    expect(debit.amount).toBe(credit.amount)
+
+    const tx = await db.queryOne<any>('SELECT * FROM transactions WHERE id = ?', [debit.transactionId])
+    expect(tx.subjectId).toBe(amortExpenseId)
+    expect(tx.accountId).toBe(prepaidAccountId)
   })
 
   it('should decrement remaining periods on execute', async () => {
-    const expenseSub = await resolve.id('50101')
     const id = await svc.create({
-      transactionId: dummyTxId, l3SubjectId: expenseSub,
+      transactionId: dummyTxId, l3SubjectId: prepaidAccountId,
       totalAmount: 4000, periods: 2, amountPerPeriod: 2000,
       startDate: '2026-05-01',
     })
@@ -103,7 +124,7 @@ describe('AmortizationService', () => {
       dueDate: '2026-05-15', isDone: false, createdAt: '2026-05-15',
     })
 
-    const schedules = await db.query(
+    const schedules = await db.query<any>(
       'SELECT * FROM amortization_schedules WHERE id = ?', [id]
     )
     expect(schedules[0].remainingPeriods).toBe(1)
@@ -331,7 +352,7 @@ describe('SetupService', () => {
 
     // Equity = 50000 + 2000 - 3000 = 49000
     const equityId = await resolve.id('30100')
-    const entries = await db.query(
+    const entries = await db.query<any>(
       'SELECT * FROM journal_entries WHERE subject_id = ?', [equityId]
     )
     expect(entries.length).toBeGreaterThan(0)
@@ -355,7 +376,7 @@ describe('SetupService', () => {
     })
 
     const equityId = await resolve.id('30100')
-    const entries = await db.query(
+    const entries = await db.query<any>(
       'SELECT * FROM journal_entries WHERE subject_id = ?', [equityId]
     )
     // Net equity = 10000 - 500000 = -490000 → debit

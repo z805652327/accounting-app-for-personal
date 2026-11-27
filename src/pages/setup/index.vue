@@ -19,7 +19,7 @@
           <picker :value="a.typeIndex" :range="typeOptions" @change="(e) => onAssetTypeChange(i, e)">
             <div class="picker-text">{{ typeOptions[a.typeIndex] || '选择类型' }}</div>
           </picker>
-          <span name="close" color="#C44536" size="18px" @click="form.accounts.splice(i, 1)"></span>
+          <span class="del-btn" role="button" aria-label="删除资产账户" @click.stop="form.accounts.splice(i, 1)">✕</span>
         </div>
         <div v-if="isBankType(a.accountType)" class="item-row-extra">
           <el-input v-model="a.bankName" placeholder="银行名称" class="input-half" />
@@ -27,7 +27,7 @@
         </div>
       </div>
       <div class="add-row" @click="addAsset">
-        <span name="plus" color="#C44536" size="14px"></span>
+        <span class="add-icon">＋</span>
         <span class="add-text">添加资产账户</span>
       </div>
     </div>
@@ -46,7 +46,7 @@
           <picker :value="l.typeIndex" :range="liabilityTypeOptions" @change="(e) => onLiabTypeChange(i, e)">
             <div class="picker-text">{{ liabilityTypeOptions[l.typeIndex] || '选择类型' }}</div>
           </picker>
-          <span name="close" color="#C44536" size="18px" @click="form.liabilities.splice(i, 1)"></span>
+          <span class="del-btn" role="button" aria-label="删除负债账户" @click.stop="form.liabilities.splice(i, 1)">✕</span>
         </div>
         <div v-if="l.accountType === 'credit_card'" class="item-row-extra">
           <el-input v-model="l.bankName" placeholder="发卡银行" class="input-half" />
@@ -54,7 +54,7 @@
         </div>
       </div>
       <div class="add-row" @click="addLiability">
-        <span name="plus" color="#C44536" size="14px"></span>
+        <span class="add-icon">＋</span>
         <span class="add-text">添加负债账户</span>
       </div>
     </div>
@@ -275,6 +275,34 @@ onMounted(async () => {
 .input-name { flex: 3; }
 .input-balance { flex: 2; }
 .input-half { flex: 1; }
+
+/* 可点击删除热区（替代不存在的 uni-icons） */
+.del-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
+  border-radius: 6px;
+  color: #C44536;
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+  user-select: none;
+
+  &:active { background: #FDF4F2; }
+}
+.add-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  color: #C44536;
+  font-size: 15px;
+  line-height: 1;
+}
 
 .picker-text {
   font-size: 14px; color: #C44536; padding: 5px 10px;

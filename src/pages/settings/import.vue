@@ -1,7 +1,10 @@
 <template>
   <div class="page-import">
     <div class="card">
-      <span class="desc">选择 JSON 备份文件导入。重复交易将列出供您选择保留或跳过。</span>
+      <span class="desc">
+        选择 JSON 备份文件导入。导入前会做全量预校验（格式版本、必填字段、科目/账户外键、分录完整性、借贷平衡），
+        <b>任一条不通过则一条都不写入</b>；重复交易将列出供您选择保留或跳过。
+      </span>
       <el-button type="primary" @click="pickFile" :loading="loading">选择文件并导入</el-button>
     </div>
 
@@ -15,12 +18,29 @@
 
     <!-- Import Report -->
     <div v-if="report" class="report-card">
-      <div class="report-title">导入报告</div>
+      <div class="report-title">
+        导入报告
+        <span v-if="!report.ok" class="r-red">（已拒绝，未写入任何数据）</span>
+      </div>
       <div class="report-row"><span>新增交易</span><span class="r-green">{{ report.added }}</span></div>
-      <div class="report-row"><span>跳过（重复）</span><span class="r-yellow">{{ report.skipped }}</span></div>
+      <div class="report-row">
+        <span>跳过（库内已存在）</span><span class="r-yellow">{{ report.skipped }}</span>
+        <span class="row-hint">同一天同金额同备注的多笔交易是合法独立交易，只按「库内已有条数」抵扣</span>
+      </div>
       <div class="report-row"><span>失败</span><span class="r-red">{{ report.failed }}</span></div>
+      <div v-if="report.issues.length > 0" class="dup-section">
+        <span class="dup-title">拒绝原因（逐条）：</span>
+        <div v-for="(issue, i) in report.issues.slice(0, 50)" :key="i" class="dup-item r-red">
+          {{ issue.row >= 0 ? `#${issue.row + 1} ` : '' }}{{ issue.message }}
+        </div>
+        <div v-if="report.issues.length > 50" class="dup-item">…及其他 {{ report.issues.length - 50 }} 处问题</div>
+      </div>
+      <div v-if="report.createdSubjects > 0 || report.createdAccounts > 0" class="report-row">
+        <span>跨设备补齐依赖</span>
+        <span class="r-green">科目 {{ report.createdSubjects }} · 账户 {{ report.createdAccounts }}</span>
+      </div>
       <div v-if="report.duplicates.length > 0" class="dup-section">
-        <span class="dup-title">重复交易：</span>
+        <span class="dup-title">库内已存在（按指纹计数抵扣，未重复写入）：</span>
         <div v-for="(dup, i) in report.duplicates" :key="i" class="dup-item">
           {{ dup.txDate }} · ¥{{ dup.amount.toFixed(2) }} · {{ dup.note || '—' }}
         </div>
@@ -33,158 +53,67 @@
 import { uni } from '@/uni-shim'
 import { ref, computed } from 'vue'
 import { getDatabase } from '@/database/factory'
+import { importBackup, chooseFileWithTimeout, type ImportIssue } from './import-pipeline'
 
 const loading = ref(false)
 const progress = ref({ current: 0, total: 0 })
 const progressPct = computed(() => progress.value.total > 0 ? Math.round(progress.value.current / progress.value.total * 100) : 0)
 const report = ref<{
+  ok: boolean
   added: number; skipped: number; failed: number;
   duplicates: { txDate: string; amount: number; note: string }[]
+  issues: ImportIssue[]
+  createdSubjects: number; createdAccounts: number
 } | null>(null)
 
-/** Build fingerprint for dedup: date + amount + note + type */
-function fingerprint(tx: any): string {
-  return `${tx.txDate}|${tx.amount}|${tx.note || ''}|${tx.txType}`
-}
-
+/** 选文件：取消/超时都会 resolve，loading 不会卡死（UI-08，兜底逻辑在 import-pipeline.ts） */
 async function pickFile() {
+  if (loading.value) return
   loading.value = true
   try {
-    const paths = await new Promise<string[]>((resolve) => {
-      uni.chooseFile({ accept: '.json,application/json', success: (res) => resolve(res.tempFilePaths as string[]) })
-    })
-    const file = paths[0]
-    if (!file) return
+    const picked = await chooseFileWithTimeout(
+      (opts) => uni.chooseFile(opts as any),
+      { accept: '.json,application/json', timeoutMs: 120_000 }
+    )
+    if (picked.reason === 'timeout') {
+      uni.showToast({ title: '未选择文件（等待超时）', icon: 'none' })
+      return
+    }
+    const file = picked.paths[0]
+    if (!file) {
+      uni.showToast({ title: '未选择文件', icon: 'none' })
+      return
+    }
 
     const resp = await fetch(file)
     const data = await resp.json()
 
-    if (!data.transactions || !Array.isArray(data.transactions)) {
-      uni.showToast({ title: '文件格式无效：缺少 transactions 字段', icon: 'none' })
-      return
-    }
+    const total = Array.isArray(data?.transactions) ? data.transactions.length : 0
+    progress.value = { current: 0, total }
 
     const db = await getDatabase()
+    const result = await importBackup(db, data)
 
-    // Pre-fetch existing fingerprints for dedup
-    const existing = await db.query<{ txDate: string; amount: number; note: string | null; txType: string }>(
-      'SELECT tx_date, amount, note, tx_type FROM transactions WHERE is_deleted = 0'
-    )
-    const existingPrints = new Set(existing.map(fingerprint))
+    progress.value = { current: total, total }
 
-    // Pre-fetch existing subjects and accounts for conflict detection
-    const existingSubjects = await db.query<{ id: number; code: string; name: string }>('SELECT id, code, name FROM accounting_subjects')
-    const existingAccounts = await db.query<{ id: number; name: string }>('SELECT id, name FROM accounts')
-    const subjectCodeSet = new Set(existingSubjects.map(s => s.code))
-    const accountNameSet = new Set(existingAccounts.map(a => a.name))
-
-    // Detect conflicts
-    const conflicts: string[] = []
-    if (data.transactions) {
-      const seenCodes = new Set<string>()
-      for (const tx of data.transactions) {
-        if (tx.subjectCode && !subjectCodeSet.has(tx.subjectCode) && !seenCodes.has(tx.subjectCode)) {
-          seenCodes.add(tx.subjectCode)
-          conflicts.push(`科目编码 ${tx.subjectCode} 不存在`)
-        }
-      }
-    }
-    if (data.accounts && Array.isArray(data.accounts)) {
-      const seenNames = new Set<string>()
-      for (const acc of data.accounts) {
-        if (acc.name && accountNameSet.has(acc.name) && !seenNames.has(acc.name)) {
-          seenNames.add(acc.name)
-          conflicts.push(`账户 "${acc.name}" 已存在，将合并导入`)
-        }
-      }
+    report.value = {
+      ok: result.ok,
+      added: result.counts.added,
+      skipped: result.counts.skipped,
+      failed: result.counts.failed,
+      duplicates: result.duplicates,
+      issues: result.issues,
+      createdSubjects: result.createdSubjects,
+      createdAccounts: result.createdAccounts,
     }
 
-    // Warn about conflicts
-    if (conflicts.length > 0) {
-      const res = await new Promise<boolean>(resolve => {
-        uni.showModal({
-          title: `检测到 ${conflicts.length} 个冲突`,
-          content: conflicts.slice(0, 5).join('\n') + (conflicts.length > 5 ? `\n...及其他 ${conflicts.length - 5} 项` : '') + '\n\n科目编码不存在的交易将跳过。账户同名将合并到已有账户。确认继续？',
-          success: (r) => resolve(!!r.confirm),
-        })
-      })
-      if (!res) {
-        loading.value = false
-        return
-      }
+    if (!result.ok) {
+      uni.showToast({ title: `导入被拒绝：${result.issues.length} 处问题，未写入数据`, icon: 'none', duration: 3000 })
+      return
     }
-
-    let added = 0, skipped = 0, failed = 0
-    const duplicates: { txDate: string; amount: number; note: string }[] = []
-    progress.value = { current: 0, total: data.transactions.length }
-
-    for (let i = 0; i < data.transactions.length; i++) {
-      progress.value.current = i + 1
-      const tx = data.transactions[i]
-
-      // Validate required fields
-      if (!tx.txType || !tx.txDate || tx.amount === undefined) {
-        failed++
-        continue
-      }
-
-      // Dedup check
-      const fp = fingerprint(tx)
-      if (existingPrints.has(fp)) {
-        skipped++
-        duplicates.push({ txDate: tx.txDate, amount: tx.amount, note: tx.note || '' })
-        continue
-      }
-
-      try {
-        // Validate subject exists (resolve code→id if needed)
-        let subjectId = tx.subjectId
-        if (tx.subjectCode && !subjectId) {
-          const sub = await db.queryOne<{ id: number }>(
-            'SELECT id FROM accounting_subjects WHERE code = ?', [tx.subjectCode]
-          )
-          if (sub) subjectId = sub.id
-          else {
-            failed++
-            continue
-          }
-        }
-
-        const txId = await db.insert(
-          `INSERT INTO transactions (tx_type, tx_date, amount, subject_id, l3_subject_id, account_id, to_account_id, to_subject_id, note)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [tx.txType, tx.txDate, tx.amount, subjectId || 0,
-           tx.l3SubjectId || null, tx.accountId || null,
-           tx.toAccountId || null, tx.toSubjectId || null, tx.note || null]
-        )
-
-        // Import journal entries for this transaction
-        if (data.journalEntries && Array.isArray(data.journalEntries)) {
-          const txEntries = data.journalEntries.filter((je: any) =>
-            je.transactionId === tx.id || je.transactionId === i
-          )
-          for (const je of txEntries) {
-            await db.insert(
-              `INSERT INTO journal_entries (transaction_id, account_id, subject_id, l3_subject_id, direction, amount, entry_date)
-               VALUES (?, ?, ?, ?, ?, ?, ?)`,
-              [txId, je.accountId || null, je.subjectId || 0,
-               je.l3SubjectId || null, je.direction || 'debit',
-               je.amount || 0, je.entryDate || tx.txDate]
-            )
-          }
-        }
-
-        existingPrints.add(fp)
-        added++
-      } catch {
-        failed++
-      }
-    }
-
-    report.value = { added, skipped, failed, duplicates }
-    uni.showToast({ title: `新增 ${added}，跳过 ${skipped}，失败 ${failed}` })
+    uni.showToast({ title: `新增 ${result.counts.added}，跳过 ${result.counts.skipped}`, icon: 'success' })
   } catch (e: any) {
-    uni.showToast({ title: '导入失败: ' + (e.message || e), icon: 'none' })
+    uni.showToast({ title: '导入失败: ' + (e?.message || e), icon: 'none' })
   } finally {
     loading.value = false
   }
@@ -197,7 +126,8 @@ async function pickFile() {
 .desc { font-size: 13px; color: #6B6560; margin-bottom: 12px; line-height: 1.6; display: block; }
 .report-card { background: #FDFCF9; border-radius: 6px; padding: 15px; }
 .report-title { font-size: 15px; font-weight: bold; margin-bottom: 8px; }
-.report-row { display: flex; justify-content: space-between; padding: 5px 0; font-size: 13px; border-bottom: 1px solid #EDE8E0; }
+.report-row { display: flex; justify-content: space-between; padding: 5px 0; font-size: 13px; border-bottom: 1px solid #EDE8E0; flex-wrap: wrap; }
+.row-hint { flex-basis: 100%; font-size: 11px; color: #9E9790; }
 .r-green { color: #2D7D7A; }
 .r-yellow { color: #FF9500; }
 .r-red { color: #C44536; }

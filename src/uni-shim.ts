@@ -35,24 +35,53 @@ const uni = {
     document.body.appendChild(el)
     setTimeout(() => el.remove(), duration)
   },
-  async showModal({ title, content, success, confirmText, cancelText }: {
-    title: string; content: string
-    success?: (res: { confirm: boolean; cancel: boolean }) => void
-    confirmText?: string; cancelText?: string
-  }): Promise<{ confirm: boolean; cancel: boolean }> {
+  // UI-02: 必须透传 editable / placeholderText / defaultValue，并在 success 里回传 content。
+  // 调用方（settings/export.vue）已经在读 `res.content === row.value`，这条契约不能少。
+  async showModal(options: {
+    title?: string
+    content?: string
+    confirmText?: string
+    cancelText?: string
+    editable?: boolean
+    placeholderText?: string
+    defaultValue?: string
+    inputType?: string
+    maxlength?: number
+    success?: (res: { confirm: boolean; cancel: boolean; content: string }) => void
+    fail?: (err: unknown) => void
+    complete?: (res: { confirm: boolean; cancel: boolean; content: string }) => void
+  }): Promise<{ confirm: boolean; cancel: boolean; content: string }> {
     const { showModal } = await import('@/stores/dialogs')
-    const result = await showModal({ title, content, confirmText, cancelText })
-    if (success) success({ confirm: result, cancel: !result })
-    return { confirm: result, cancel: !result }
+    try {
+      const result = await showModal({
+        title: options.title || '',
+        content: options.content || '',
+        confirmText: options.confirmText,
+        cancelText: options.cancelText,
+        editable: options.editable,
+        placeholderText: options.placeholderText,
+        defaultValue: options.defaultValue,
+        inputType: options.inputType,
+        maxlength: options.maxlength,
+      })
+      if (options.success) options.success(result)
+      if (options.complete) options.complete(result)
+      return result
+    } catch (err) {
+      if (options.fail) options.fail(err)
+      throw err
+    }
   },
   async showActionSheet({ itemList, success, title }: {
     itemList: string[]
     title?: string
     success?: (res: { tapIndex: number }) => void
-  }) {
+  }): Promise<number> {
     const { showActionSheet } = await import('@/stores/dialogs')
+    // UI-14: 取消/被新调用顶掉时统一回 -1
     const idx = await showActionSheet({ itemList, title })
     if (success) success({ tapIndex: idx })
+    return idx
   },
   showLoading({ title = '加载中...' }: { title?: string } = {}) {
     const el = document.createElement('div')

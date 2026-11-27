@@ -3,10 +3,15 @@ import { TransactionRepository } from '@/repositories/transaction-repo'
 import { SubjectRepository } from '@/repositories/subject-repo'
 import { AccountRepository } from '@/repositories/account-repo'
 import { SubjectResolver } from './subject-resolver'
-import { SplitTransactionService } from './split-transaction.service'
-import type { Transaction, JournalEntry } from '@/types'
+import {
+  SplitTransactionService,
+  splitTotal,
+  assertSplitAmount,
+  type SplitInput,
+} from './split-transaction.service'
+import type { Transaction } from '@/types'
 
-interface JournalInput {
+export interface JournalInput {
   txType: Transaction['txType']
   txDate: string
   amount: number
@@ -16,7 +21,7 @@ interface JournalInput {
   toAccountId?: number | null
   toSubjectId?: number | null
   note?: string | null
-  splits?: { subjectId: number; l3SubjectId?: number; amount: number; note?: string }[]
+  splits?: SplitInput[]
   grossAmount?: number
   taxAmount?: number
   socialAmount?: number
@@ -34,27 +39,134 @@ interface JournalInput {
   disposalReason?: string
 }
 
-interface BuiltEntry {
+/** 单条待入账分录（纯数据结构，不含 id / 交易 id） */
+export interface BuiltEntry {
   direction: 'debit' | 'credit'
   subjectId: number
-  accountId: number | null | undefined
-  l3SubjectId: number | null | undefined
+  accountId: number | null
+  l3SubjectId: number | null
   amount: number
+}
+
+/**
+ * 副作用告警的稳定标识 —— UI / 测试只认 code，`message` 文案可以随时改。
+ * （教训：拿中文字符串当契约，文案一调断言/UI 判断就静默失效。）
+ */
+export type SideEffectWarningCode =
+  | 'SCHEMA_V3_PENDING' // 账本 investment_lots 还没有 transaction_id，批次只能按签名匹配
+  | 'LOT_AMBIGUOUS'     // 同日同账户有多条无 txId 老批次，无法确定哪条属于本交易
+
+export interface SideEffectWarning {
+  code: SideEffectWarningCode
+  message: string
+}
+
+/** JE-11: 金额唯一收口函数 —— 全项目金额比较用整数分，入账前必须过这里 */
+export const round2 = (x: number | null | undefined): number => {
+  const n = Number(x)
+  if (!Number.isFinite(n)) return 0
+  return Math.round(n * 100) / 100
+}
+
+/** 资产科目编码 → 累计折旧科目编码 */
+const DEPRECIATION_SUBJECT_BY_ASSET_CODE: Record<string, string> = {
+  '13101': '15101',
+  '13102': '15102',
+  '13103': '15103',
+  '13104': '15104',
+}
+
+/** 借贷平衡容差：半分钱 */
+export const BALANCE_TOLERANCE = 0.005
+
+/**
+ * 日期唯一收口：无论调用方给 `YYYY`、`YYYY-MM`、`YYYYMMDD` 还是 `YYYY-MM-DD`，
+ * 一律返回 10 字符 `YYYY-MM-DD`（BUGS.md §0.7 / §3.7）。
+ */
+export function fullDate(input: string | null | undefined): string {
+  const raw = String(input ?? '').trim()
+  const dashed = /^(\d{4})-(\d{1,2})(?:-(\d{1,2}))?$/.exec(raw)
+  const compact = /^(\d{4})(\d{2})(\d{2})$/.exec(raw)
+  const yearOnly = /^(\d{4})$/.exec(raw)
+  let y: number, m: number, d: number
+
+  if (dashed) {
+    y = Number(dashed[1]); m = Number(dashed[2]); d = Number(dashed[3] ?? '01')
+  } else if (compact) {
+    y = Number(compact[1]); m = Number(compact[2]); d = Number(compact[3])
+  } else if (yearOnly) {
+    y = Number(yearOnly[1]); m = 1; d = 1
+  } else {
+    throw new Error(`日期格式非法（要求 YYYY-MM-DD）：${raw || '(空)'}`)
+  }
+
+  const probe = new Date(y, m - 1, d)
+  if (probe.getFullYear() !== y || probe.getMonth() !== m - 1 || probe.getDate() !== d) {
+    throw new Error(`日期不存在：${raw}`)
+  }
+  const out = `${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`
+  if (out.length !== 10) throw new Error(`日期未收敛到 10 字符：${out}`)
+  return out
+}
+
+/** entry_date 硬校验：数据库里只允许 10 字符全日期 */
+function assertFullDate(value: string): string {
+  if (typeof value !== 'string' || value.length !== 10 || !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    throw new Error(`entry_date 必须是 YYYY-MM-DD（10 字符），实际为 ${JSON.stringify(value)}`)
+  }
+  return value
+}
+
+/** 会计恒等式守卫：Σdebit === Σcredit（误差 < 0.005） */
+export function assertBalanced(entries: BuiltEntry[], context = '分录'): void {
+  let debit = 0
+  let credit = 0
+  for (const e of entries) {
+    if (!(e.amount > 0)) throw new Error(`${context}存在非正金额：${e.amount}`)
+    if (!(e.subjectId > 0)) throw new Error(`${context}存在空科目（subjectId=${e.subjectId}）`)
+    if (e.direction === 'debit') debit += e.amount
+    else credit += e.amount
+  }
+  if (Math.abs(debit - credit) >= BALANCE_TOLERANCE) {
+    throw new Error(
+      `${context}借贷不平：Σdebit=${round2(debit)} / Σcredit=${round2(credit)}（差 ${round2(debit - credit)}）`
+    )
+  }
 }
 
 // ---- Entry factory helpers (pure functions, no DB) ----
 
-const dr = (subjectId: number, amount: number, accountId?: number | null, l3SubjectId?: number | null): BuiltEntry =>
-  ({ direction: 'debit', subjectId, accountId: accountId ?? null, l3SubjectId: l3SubjectId ?? null, amount })
+const dr = (
+  subjectId: number,
+  amount: number,
+  accountId?: number | null,
+  l3SubjectId?: number | null,
+): BuiltEntry => ({
+  direction: 'debit', subjectId, accountId: accountId ?? null,
+  l3SubjectId: l3SubjectId ?? null, amount: round2(amount),
+})
 
-const cr = (subjectId: number, amount: number, accountId?: number | null, l3SubjectId?: number | null): BuiltEntry =>
-  ({ direction: 'credit', subjectId, accountId: accountId ?? null, l3SubjectId: l3SubjectId ?? null, amount })
+const cr = (
+  subjectId: number,
+  amount: number,
+  accountId?: number | null,
+  l3SubjectId?: number | null,
+): BuiltEntry => ({
+  direction: 'credit', subjectId, accountId: accountId ?? null,
+  l3SubjectId: l3SubjectId ?? null, amount: round2(amount),
+})
+
+function assertEditable(tx: Transaction): void {
+  if (tx.isDeleted) throw new Error('已删除的交易无法修改')
+  if (tx.archived) throw new Error('已归档的交易无法修改')
+}
 
 export class JournalEntryBuilder {
   private txRepo: TransactionRepository
   private subjectRepo: SubjectRepository
   private accountRepo: AccountRepository
   private resolve: SubjectResolver
+  private txDepth = 0
 
   constructor(private db: IDatabase) {
     this.txRepo = new TransactionRepository(db)
@@ -63,102 +175,486 @@ export class JournalEntryBuilder {
     this.resolve = new SubjectResolver(db)
   }
 
-  // ---- Public API ----
+  // ================================================================
+  // Public API
+  // ================================================================
 
+  /**
+   * 新建交易。
+   * JE-03: 建交易 + 写分录 + 写副作用 + 存分拆 全部在 `db.transaction` 内，
+   * 任何一步失败整体回滚，不会留下"有交易没分录"的幽灵账。
+   */
   async process(input: JournalInput): Promise<{ transactionId: number; entries: BuiltEntry[] }> {
     await this.resolve.preload()
-    input.accountId = input.accountId ?? null
-    input.l3SubjectId = input.l3SubjectId ?? null
-    input.toAccountId = input.toAccountId ?? null
-    input.toSubjectId = input.toSubjectId ?? null
 
-    const entries = await this.buildEntries(input)
-    const txId = await this.saveTransaction(input)
-    await this.persistEntries(txId, entries, input.txDate)
+    const normalized = await this.normalize(input)
+    // buildEntries 是纯函数：先算成功，再开事务写库
+    const entries = await this.buildEntries(normalized)
+    this.assertUsable(entries, normalized)
+    // 会计恒等式闸门：任何模板写错借贷都在这里炸掉，绝不静默入库
+    assertBalanced(entries, '新建交易分录')
 
-    if (input.splits && input.splits.length > 0) {
-      await new SplitTransactionService(this.db).saveSplits(txId, input.splits)
-    }
-    return { transactionId: txId, entries }
+    const transactionId = await this.withTransaction(async () => {
+      const txId = await this.saveTransaction(normalized)
+      await this.persistEntries(txId, entries, normalized.txDate)
+      // JE-01/JE-06/JE-07: 副作用三张表必须在拿到真实 txId 之后写
+      await this.persistSideEffects(txId, normalized)
+      if (normalized.splits && normalized.splits.length > 0) {
+        await new SplitTransactionService(this.db).saveSplits(txId, normalized.splits)
+      }
+      return txId
+    })
+
+    return { transactionId, entries }
   }
 
-  async update(txId: number, input: JournalInput, changeReason = 'user_edit'): Promise<void> {
+  /**
+   * 编辑交易。
+   * JE-02: 顺序固定为 —— 归档/删除守卫 → buildEntries 成功 → 事务内清理旧副作用
+   * → 删旧分录 → 写新分录 → 回填主表。绝不允许"先删后建"。
+   */
+  async update(
+    txId: number,
+    input: JournalInput,
+    changeReason = 'user_edit',
+  ): Promise<{ warnings: SideEffectWarning[] }> {
     await this.resolve.preload()
-    input.accountId = input.accountId ?? null
-    input.l3SubjectId = input.l3SubjectId ?? null
-    input.toAccountId = input.toAccountId ?? null
-    input.toSubjectId = input.toSubjectId ?? null
 
     const old = await this.txRepo.findById(txId)
     if (!old) throw new Error('交易不存在')
+    // 守卫必须发生在任何 DELETE 之前：归档交易被清空是 JE-02 的原始症状
+    assertEditable(old)
 
-    for (const je of await this.txRepo.getJournalEntries(txId)) {
-      await this.db.execute('DELETE FROM journal_entries WHERE id = ?', [je.id])
-    }
+    const normalized = await this.normalize(input, old)
+    const entries = await this.buildEntries(normalized)
+    this.assertUsable(entries, normalized)
+    // 借贷不平必须在删旧分录之前炸掉，否则旧数据已被清空
+    assertBalanced(entries, '编辑交易分录')
 
-    const entries = await this.buildEntries(input)
-    await this.persistEntries(txId, entries, input.txDate)
+    const amount = this.semanticAmount(normalized)
+    const warnings: SideEffectWarning[] = []
 
-    await this.txRepo.update(txId, {
-      txType: input.txType,
-      txDate: input.txDate,
-      amount: input.amount,
-      subjectId: await this.resolveSubjectId(input.subjectId, input.accountId),
-      l3SubjectId: input.l3SubjectId,
-      accountId: input.accountId,
-      toAccountId: input.toAccountId,
-      toSubjectId: input.toSubjectId,
-      note: input.note ?? null,
+    await this.withTransaction(async () => {
+      const current = await this.txRepo.findById(txId)
+      if (!current) throw new Error('交易不存在')
+      assertEditable(current)
+
+      // JE-07: 先清掉这条交易上一次产生的 lot / 折旧配置 / 摊提计划
+      warnings.push(...(await this.clearSideEffects(txId, current)))
+
+      await this.db.execute('DELETE FROM journal_entries WHERE transaction_id = ?', [txId])
+      await this.persistEntries(txId, entries, normalized.txDate)
+
+      await this.txRepo.update(txId, {
+        txType: normalized.txType,
+        txDate: normalized.txDate,
+        amount,
+        subjectId: normalized.subjectId,
+        l3SubjectId: normalized.l3SubjectId ?? null,
+        accountId: normalized.accountId ?? null,
+        toAccountId: normalized.toAccountId ?? null,
+        toSubjectId: normalized.toSubjectId ?? null,
+        note: normalized.note ?? null,
+      })
+
+      await this.persistSideEffects(txId, normalized)
+
+      const splitSvc = new SplitTransactionService(this.db)
+      if (normalized.splits && normalized.splits.length > 0) {
+        await splitSvc.saveSplits(txId, normalized.splits)
+      } else if (normalized.splits && normalized.splits.length === 0) {
+        await splitSvc.deleteByTransaction(txId)
+      }
+
+      const changes: Record<string, { old: any; new: any }> = {}
+      if (old.txDate !== normalized.txDate) changes.txDate = { old: old.txDate, new: normalized.txDate }
+      if (round2(old.amount) !== amount) changes.amount = { old: old.amount, new: amount }
+      if (old.subjectId !== normalized.subjectId) changes.subjectId = { old: old.subjectId, new: normalized.subjectId }
+      if ((old.note ?? '') !== (normalized.note ?? '')) changes.note = { old: old.note, new: normalized.note }
+      if (old.txType !== normalized.txType) changes.txType = { old: old.txType, new: normalized.txType }
+      if (Object.keys(changes).length > 0) {
+        await this.txRepo.recordEditHistory(txId, changeReason, changes)
+      }
+
+      // 副作用无法自动归属 → 批次成本可能不准，必须留审计痕迹（不能只打日志）
+      if (warnings.length > 0) {
+        await this.txRepo.recordEditHistory(txId, 'side_effect_unresolved', {
+          investmentLots: {
+            old: warnings.map(w => `${w.code}: ${w.message}`).join(' | '),
+            new: 'manual_check_required',
+          },
+        })
+      }
     })
 
-    if (input.splits) {
-      await new SplitTransactionService(this.db).saveSplits(txId, input.splits)
-    }
+    return { warnings }
+  }
 
-    const changes: Record<string, {old: any, new: any}> = {}
-    if (old.txDate !== input.txDate) changes.txDate = {old: old.txDate, new: input.txDate}
-    if (old.amount !== input.amount) changes.amount = {old: old.amount, new: input.amount}
-    if (old.subjectId !== input.subjectId) changes.subjectId = {old: old.subjectId, new: input.subjectId}
-    if ((old.note ?? '') !== (input.note ?? '')) changes.note = {old: old.note, new: input.note}
-    if (Object.keys(changes).length > 0) {
-      await this.txRepo.recordEditHistory(txId, changeReason, changes)
+  // ================================================================
+  // 副作用（三张表）—— C 负责写，E 负责读
+  // ================================================================
+
+  /**
+   * 分录之外的持久化：`investment_lots` / `depreciation_configs` / `amortization_schedules`。
+   * 必须在拿到真实 txId、且处于 `db.transaction` 内时调用。
+   */
+  async persistSideEffects(txId: number, input: JournalInput): Promise<void> {
+    switch (input.txType) {
+      case 'investment_buy':
+        return this.persistInvestmentLot(txId, input)
+      case 'investment_sell':
+        return this.persistInvestmentSell(input)
+      case 'prepaid_amortize':
+        return this.persistAmortizationSchedule(txId, input)
+      case 'asset_purchase':
+        return this.persistAssetPurchaseSideEffects(txId, input)
+      case 'asset_dispose':
+        return this.persistAssetDisposeSideEffects(input)
+      default:
+        return
     }
   }
 
-  // ---- Persistence helpers ----
+  /** 清理某条交易上一版留下的副作用行（编辑时调用，JE-07）。返回无法自动归属的告警。 */
+  async clearSideEffects(txId: number, old: Transaction): Promise<SideEffectWarning[]> {
+    const warnings: SideEffectWarning[] = []
+    // amortization_schedules 有 transaction_id，可以精确定位
+    await this.db.execute('DELETE FROM amortization_schedules WHERE transaction_id = ?', [txId])
 
-  private async saveTransaction(input: JournalInput): Promise<number> {
-    return this.txRepo.create({
-      txType: input.txType, txDate: input.txDate, amount: input.amount,
-      subjectId: await this.resolveSubjectId(input.subjectId, input.accountId),
-      l3SubjectId: input.l3SubjectId, accountId: input.accountId,
-      toAccountId: input.toAccountId, toSubjectId: input.toSubjectId,
-      note: input.note ?? null,
-    })
+    // investment_lots：有 transaction_id 列时按交易精确删；
+    // 只有"这条交易根本没有带 tx id 的批次"（v3 之前入库的老行）才走 NULL 兜底，
+    // 否则会误删另一笔老交易的同日同成本批次。
+    if (old.txType === 'investment_buy' && old.l3SubjectId) {
+      if (await this.lotHasTransactionId()) {
+        const tagged = await this.db.queryOne<{ c: number }>(
+          'SELECT COUNT(*) as c FROM investment_lots WHERE transaction_id = ?', [txId]
+        )
+        if ((tagged?.c ?? 0) > 0) {
+          await this.db.execute('DELETE FROM investment_lots WHERE transaction_id = ?', [txId])
+        } else {
+          const warning = await this.deleteOrphanLot(old)
+          if (warning) warnings.push(warning)
+        }
+      } else {
+        // 库没升级到 v3：不静默降级——把"只能按成本/数量匹配"这件事透出给调用方
+        warnings.push({
+          code: 'SCHEMA_V3_PENDING',
+          message: '当前账本的 investment_lots 缺少 transaction_id 列（schema 未升级到 v3），'
+            + '本次编辑只能按成本/数量匹配旧批次。请重启应用以触发 v3 迁移后再编辑投资交易',
+        })
+        const warning = await this.deleteOrphanLot(old)
+        if (warning) warnings.push(warning)
+      }
+    }
+
+    // depreciation_configs.account_id 是 UNIQUE → 编辑时按资产账户清掉重建
+    if (old.txType === 'asset_purchase' && old.l3SubjectId) {
+      await this.db.execute('DELETE FROM depreciation_configs WHERE account_id = ?', [old.l3SubjectId])
+    }
+
+    return warnings
   }
 
-  private async persistEntries(txId: number, entries: BuiltEntry[], entryDate: string): Promise<void> {
-    for (const e of entries) {
-      await this.txRepo.insertJournalEntry({
-        transactionId: txId, accountId: e.accountId, subjectId: e.subjectId,
-        l3SubjectId: e.l3SubjectId, direction: e.direction, amount: e.amount,
-        entryDate,
+  /**
+   * 删除「本交易建的、但还没有 transaction_id 的」旧批次，返回无法自动归属的告警。
+   *
+   * 两档，越往后越保守：
+   * 1. 签名匹配（`remaining_cost = 旧金额` 且 `remaining_qty = quantity`）= 一次都没卖过的批次，
+   *    一定对得上；同签名多行时它们成本/数量完全等价，删哪条对成本总额都无差别；
+   * 2. 已被部分卖出 → 签名必落空。只有 `(l3, buy_date)` 下**唯一**一条未归属批次才删；
+   *    命中 0 或多条 → 一行都不删，返回 `LOT_AMBIGUOUS` 告警（绝不按 id 大小猜一个）。
+   */
+  private async deleteOrphanLot(old: Transaction): Promise<SideEffectWarning | null> {
+    const l3 = old.l3SubjectId!
+    const date = this.safeDate(old.txDate)
+    const cost = round2(old.amount)
+    const orphan = await this.orphanLotPredicate()
+
+    const matched = await this.db.queryOne<{ id: number }>(
+      `SELECT id FROM investment_lots
+       WHERE l3_subject_id = ? AND buy_date = ?
+         AND ABS(remaining_cost - ?) < 0.005
+         AND ABS(remaining_qty - quantity) < 0.0001
+         AND ${orphan}
+       ORDER BY id ASC LIMIT 1`,
+      [l3, date, cost]
+    )
+    if (matched) {
+      await this.db.execute('DELETE FROM investment_lots WHERE id = ?', [matched.id])
+      return null
+    }
+
+    // 第二档：仓位动过，签名对不上 —— 只有"唯一候选"才敢删
+    const candidates = await this.db.query<{ id: number }>(
+      `SELECT id FROM investment_lots
+       WHERE l3_subject_id = ? AND buy_date = ? AND ${orphan}
+       LIMIT 2`,
+      [l3, date]
+    )
+
+    if (candidates.length === 1) {
+      await this.db.execute('DELETE FROM investment_lots WHERE id = ?', [candidates[0].id])
+      return null
+    }
+    if (candidates.length === 0) return null
+
+    return {
+      code: 'LOT_AMBIGUOUS',
+      message: `投资批次无法自动归属：账户 ${l3} 在 ${date} 存在多条无 transaction_id 的历史批次，`
+        + `且成本已被卖出改变，无法确定哪条属于本交易。已保留全部旧行并新建本交易批次，`
+        + `请到 investment_lots 手工核对（避免静默算错成本）`,
+    }
+  }
+
+  /** 只在「有 transaction_id 列」时把范围限制为旧脏行，否则全表 */
+  private async orphanLotPredicate(): Promise<string> {
+    return (await this.lotHasTransactionId()) ? 'transaction_id IS NULL' : '1 = 1'
+  }
+
+  /**
+   * `investment_lots.transaction_id` 是否已由 schema v3 迁移补齐（结果缓存）。
+   *
+   * 探测只做"兼容旧快照"，不允许变成掩盖未迁移的静音开关：
+   * - PRAGMA 读不出来 → 直接抛错（宁可让用户看到"请重启完成迁移"，也不猜着删批次）；
+   * - 列确实不存在（v2 老库在本次编辑时还没迁移）→ 返回 false，由 clearSideEffects 发告警。
+   */
+  private lotTxIdColumn: boolean | null = null
+  private async lotHasTransactionId(): Promise<boolean> {
+    if (this.lotTxIdColumn !== null) return this.lotTxIdColumn
+    let cols: { name: string }[]
+    try {
+      cols = await this.db.query<{ name: string }>('PRAGMA table_info(investment_lots)')
+    } catch (e) {
+      throw new Error(
+        '无法读取 investment_lots 结构（PRAGMA table_info 失败）：'
+        + `请重启应用以触发 schema v3 迁移后再操作投资交易。原始错误：${(e as Error).message}`
+      )
+    }
+    if (!cols || cols.length === 0) {
+      throw new Error('无法读取 investment_lots 结构（表不存在或不可读）：请重启应用以完成数据库初始化')
+    }
+    this.lotTxIdColumn = cols.some(c => c.name === 'transaction_id')
+    return this.lotTxIdColumn
+  }
+
+  private async persistInvestmentLot(txId: number, input: JournalInput): Promise<void> {
+    const l3 = input.l3SubjectId
+    if (!l3) return // 没有归集账户就无法建批次，但不影响分录本身
+    const qty = round2(input.quantity && input.quantity > 0 ? input.quantity : 1)
+    const unitCost = round2(
+      input.unitPrice && input.unitPrice > 0 ? input.unitPrice : input.amount / (qty || 1)
+    )
+    const cost = round2(input.amount)
+    const date = this.safeDate(input.txDate)
+
+    if (await this.lotHasTransactionId()) {
+      await this.db.insert(
+        `INSERT INTO investment_lots
+          (transaction_id, l3_subject_id, buy_date, quantity, unit_cost, remaining_qty, remaining_cost)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        [txId, l3, date, qty, unitCost, qty, cost]
+      )
+      return
+    }
+
+    await this.db.insert(
+      `INSERT INTO investment_lots (l3_subject_id, buy_date, quantity, unit_cost, remaining_qty, remaining_cost)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      [l3, date, qty, unitCost, qty, cost]
+    )
+  }
+
+  private async persistInvestmentSell(input: JournalInput): Promise<void> {
+    const l3 = input.l3SubjectId
+    if (!l3) return
+    await this.reduceLots(l3, input.quantity)
+  }
+
+  private async persistAmortizationSchedule(txId: number, input: JournalInput): Promise<void> {
+    const prepaid = round2(input.prepaidAmount ?? 0)
+    if (prepaid <= 0) return
+    const months = this.estimatePrepaidMonths(input)
+    if (months <= 0) return
+
+    // JE-06: 用真实 txId；l3SubjectId 为空时退到付款账户，保证计划仍有归集对象
+    const l3 = input.l3SubjectId ?? input.accountId ?? null
+    if (!l3) return
+
+    await this.db.insert(
+      `INSERT INTO amortization_schedules
+        (transaction_id, l3_subject_id, total_amount, periods, amount_per_period, remaining_periods, start_date, is_active)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 1)`,
+      [
+        txId, l3, prepaid, months,
+        round2(prepaid / months), months,
+        assertFullDate(fullDate(input.txDate)),
+      ]
+    )
+  }
+
+  private async persistAssetPurchaseSideEffects(txId: number, input: JournalInput): Promise<void> {
+    const months = Number(input.depreciationMonths ?? 0)
+    if (!(months > 0)) return
+
+    const subject = await this.subjectRepo.findById(input.subjectId)
+    if (!subject) return
+    const depCode = DEPRECIATION_SUBJECT_BY_ASSET_CODE[subject.code]
+    if (!depCode) return // 该资产科目不计提折旧
+
+    let assetAccountId = input.l3SubjectId ?? null
+    if (!assetAccountId) {
+      const assetName = input.note || '固定资产'
+      const subjectCode = await this.accountRepo.getNextSubjectCode(input.subjectId)
+      assetAccountId = await this.accountRepo.create({
+        name: assetName,
+        subjectCode,
+        accountType: 'fixed_asset',
+        subjectId: input.subjectId,
       })
     }
+
+    const depSubjId = await this.resolve.id(depCode)
+    const assetName = input.note || subject.name || '固定资产'
+
+    // account_id UNIQUE：先删后建，编辑多少次都只有一行（JE-07）
+    await this.db.execute('DELETE FROM depreciation_configs WHERE account_id = ?', [assetAccountId])
+    await this.db.insert(
+      `INSERT INTO depreciation_configs
+        (account_id, asset_name, original_value, residual_value, useful_months, method, depreciation_subject_id, start_date, is_active)
+       VALUES (?, ?, ?, ?, ?, 'straight_line', ?, ?, 1)`,
+      [
+        assetAccountId, assetName, round2(input.amount), round2(input.residualValue ?? 0),
+        Math.trunc(months), depSubjId, assertFullDate(fullDate(input.txDate)),
+      ]
+    )
+
+    // 把资产账户回填到主表与购置分录，WP-E 按 l3 归集累计折旧才有依据（JE-12）
+    await this.db.execute('UPDATE transactions SET l3_subject_id = ? WHERE id = ?', [assetAccountId, txId])
+    await this.db.execute(
+      `UPDATE journal_entries SET l3_subject_id = ?
+       WHERE transaction_id = ? AND subject_id = ? AND direction = 'debit'`,
+      [assetAccountId, txId, input.subjectId]
+    )
   }
 
-  /** Fallback subjectId = 0 → resolve from account's L2 subject */
-  private async resolveSubjectId(subjectId: number, accountId: number | null | undefined): Promise<number> {
-    if (!subjectId && accountId) {
-      try { return await this.getAccountSubjectId(accountId) }
-      catch { /* ignore */ }
+  private async persistAssetDisposeSideEffects(input: JournalInput): Promise<void> {
+    if (!input.l3SubjectId) return
+    await this.db.execute(
+      'UPDATE depreciation_configs SET is_active = 0 WHERE account_id = ?',
+      [input.l3SubjectId]
+    )
+  }
+
+  // ================================================================
+  // 输入归一化 / 校验
+  // ================================================================
+
+  /**
+   * 统一入口解析（JE-09 / JE-10 / JE-11）：
+   * - 日期收敛到 10 字符；
+   * - 金额 round2；
+   * - subjectId<=0 不再静默写 0，先按分拆/账户回推，仍拿不到就抛错；
+   * - 分拆合计必须等于表单金额。
+   */
+  private async normalize(raw: JournalInput, old?: Transaction | null): Promise<JournalInput> {
+    const input: JournalInput = { ...raw }
+    input.txDate = assertFullDate(fullDate(raw.txDate))
+    input.amount = round2(raw.amount)
+    input.accountId = raw.accountId ?? null
+    input.l3SubjectId = raw.l3SubjectId ?? null
+    input.toAccountId = raw.toAccountId ?? null
+    input.toSubjectId = raw.toSubjectId ?? null
+    input.note = raw.note ?? null
+
+    if (raw.splits) {
+      input.splits = raw.splits.map(s => ({
+        subjectId: Number(s.subjectId) || 0,
+        l3SubjectId: s.l3SubjectId ?? null,
+        amount: round2(s.amount),
+        note: s.note,
+      }))
     }
-    return subjectId
+
+    const hasSplits = !!input.splits && input.splits.length > 0
+    if (!(input.amount > 0) && !hasSplits && !((raw.marketValue ?? 0) > 0)) {
+      throw new Error('金额必须大于 0')
+    }
+
+    if (hasSplits) {
+      // JE-10: 分拆合计必须等于表单金额
+      assertSplitAmount(input.splits!, input.amount)
+    }
+
+    // JE-09: 入口解析科目，绝不让 subjectId=0 的分录落库
+    let subjectId = Number(raw.subjectId) || 0
+    if (subjectId <= 0 && hasSplits) subjectId = input.splits![0].subjectId
+    if (subjectId <= 0 && input.accountId) subjectId = await this.getAccountSubjectId(input.accountId)
+    if (!(subjectId > 0)) throw new Error('科目不能为空：subjectId<=0 且无法从分拆/账户回推')
+    input.subjectId = subjectId
+
+    // 编辑时可折旧/可归集资产沿用原交易的资产账户，避免重复建账户（JE-07）
+    if (!input.l3SubjectId && old?.l3SubjectId && old.txType === input.txType) {
+      if (input.txType === 'asset_purchase' || input.txType === 'asset_dispose'
+        || input.txType === 'investment_buy' || input.txType === 'investment_sell'
+        || input.txType === 'valuation_adjust') {
+        input.l3SubjectId = old.l3SubjectId
+      }
+    }
+
+    return input
   }
 
-  // ---- Routing ----
+  /**
+   * JE-08: `transactions.amount` 存"该类型明确的语义金额"，
+   * 而不是表单原值 —— 工资=税前 gross、分拆=分项合计、资产处置=实收 proceeds。
+   */
+  private semanticAmount(input: JournalInput): number {
+    switch (input.txType) {
+      case 'salary':
+        return round2(input.grossAmount ?? input.amount)
+      case 'expense':
+        return input.splits && input.splits.length > 0
+          ? round2(splitTotal(input.splits))
+          : round2(input.amount)
+      case 'asset_dispose':
+        return round2(input.disposalProceeds ?? input.amount)
+      case 'valuation_adjust':
+        return round2(input.marketValue ?? input.amount)
+      case 'loan_repay': {
+        const plan = this.loanRepayPlan(input)
+        return plan.total
+      }
+      default:
+        return round2(input.amount)
+    }
+  }
 
-  private async buildEntries(input: JournalInput): Promise<BuiltEntry[]> {
+  /** 空分录（估值无变化等）不允许建交易（JE-04） */
+  private assertUsable(entries: BuiltEntry[], input: JournalInput): void {
+    if (entries.length === 0) {
+      if (input.txType === 'valuation_adjust') {
+        throw new Error('估值未发生变化（目标市值 = 当前账面价值），无需调整')
+      }
+      throw new Error('未生成任何会计分录，交易未创建')
+    }
+  }
+
+  // ================================================================
+  // 路由
+  // ================================================================
+
+  /** 纯函数：只读库、只返回分录数组，绝不写库 */
+  async buildEntries(input: JournalInput): Promise<BuiltEntry[]> {
+    const entries = await this.route(input)
+    for (const e of entries) {
+      e.amount = round2(e.amount)
+      if (e.accountId !== undefined) e.accountId = e.accountId ?? null
+      if (e.l3SubjectId !== undefined) e.l3SubjectId = e.l3SubjectId ?? null
+    }
+    return entries.filter(e => e.amount > 0)
+  }
+
+  private async route(input: JournalInput): Promise<BuiltEntry[]> {
     switch (input.txType) {
       case 'income':            return this.buildIncome(input)
       case 'expense':           return this.buildExpense(input)
@@ -174,269 +670,349 @@ export class JournalEntryBuilder {
       case 'asset_dispose':     return this.buildAssetDispose(input)
       case 'credit_card_spend': return this.buildCreditCardSpend(input)
       case 'credit_card_repay': return this.buildCreditCardRepay(input)
-      default: throw new Error(`Unknown txType: ${input.txType}`)
+      default: throw new Error(`未知交易类型：${(input as JournalInput).txType}`)
     }
   }
 
-  // ---- Transaction templates ----
+  // ================================================================
+  // 分录模板
+  // ================================================================
 
   // 收入: Dr 现金/存款 → Cr 收入科目
   private async buildIncome(input: JournalInput): Promise<BuiltEntry[]> {
-    const accSub = await this.getAccountSubjectId(input.accountId!)
+    const accSub = await this.requireAccountSubject(input.accountId, '收入')
+    const amount = round2(input.amount)
     return [
-      dr(accSub, input.amount, input.accountId),
-      cr(input.subjectId, input.amount, null, input.l3SubjectId),
+      dr(accSub, amount, input.accountId),
+      cr(input.subjectId, amount, null, input.l3SubjectId),
     ]
   }
 
   // 支出 (支持分拆): Dr 费用科目(s) → Cr 现金/存款
   private async buildExpense(input: JournalInput): Promise<BuiltEntry[]> {
-    const accSub = await this.getAccountSubjectId(input.accountId!)
+    const accSub = await this.requireAccountSubject(input.accountId, '支出')
 
     if (input.splits && input.splits.length > 0) {
       const entries: BuiltEntry[] = input.splits.map(s =>
         dr(s.subjectId, s.amount, null, s.l3SubjectId ?? null)
       )
-      const total = Math.round(input.splits.reduce((s, x) => s + x.amount, 0) * 100) / 100
+      const total = splitTotal(input.splits)
       entries.push(cr(accSub, total, input.accountId))
       return entries
     }
 
+    const amount = round2(input.amount)
     return [
-      dr(input.subjectId, input.amount, null, input.l3SubjectId),
-      cr(accSub, input.amount, input.accountId),
+      dr(input.subjectId, amount, null, input.l3SubjectId),
+      cr(accSub, amount, input.accountId),
     ]
   }
 
   // 转账: Dr 目标账户 → Cr 来源账户
   private async buildTransfer(input: JournalInput): Promise<BuiltEntry[]> {
-    const fromSub = await this.getAccountSubjectId(input.accountId!)
-    const toSub = await this.getAccountSubjectId(input.toAccountId!)
+    const fromSub = await this.requireAccountSubject(input.accountId, '转账（转出）')
+    const toSub = await this.requireAccountSubject(input.toAccountId, '转账（转入）')
+    if (input.accountId === input.toAccountId) throw new Error('转出与转入不能是同一个账户')
+    const amount = round2(input.amount)
     return [
-      dr(toSub, input.amount, input.toAccountId),
-      cr(fromSub, input.amount, input.accountId),
+      dr(toSub, amount, input.toAccountId),
+      cr(fromSub, amount, input.accountId),
     ]
   }
 
   // 发工资: Dr 现金(实发) + 税费 + 社保 → Cr 工资收入(税前)
   private async buildSalary(input: JournalInput): Promise<BuiltEntry[]> {
-    const gross = input.grossAmount ?? input.amount
-    const tax = input.taxAmount ?? 0
-    const social = input.socialAmount ?? 0
-    const accSub = await this.getAccountSubjectId(input.accountId!)
+    const gross = round2(input.grossAmount ?? input.amount)
+    const tax = round2(input.taxAmount ?? 0)
+    const social = round2(input.socialAmount ?? 0)
+    if (tax < 0 || social < 0) throw new Error('税费/社保不能为负')
+    if (tax + social > gross + BALANCE_TOLERANCE) {
+      throw new Error(`工资拆分不自洽：税费 ${tax} + 社保 ${social} > 税前 ${gross}`)
+    }
+    const accSub = await this.requireAccountSubject(input.accountId, '工资')
 
     const entries: BuiltEntry[] = [
       dr(accSub, gross - tax - social, input.accountId),
       cr(input.subjectId, gross, null, input.l3SubjectId),
     ]
-    if (tax > 0) entries.push(dr(await this.resolve.id(50803), tax))
-    if (social > 0) entries.push(dr(await this.resolve.id(50804), social))
+    if (tax > 0) entries.push(dr(await this.resolve.id('50803'), tax))
+    if (social > 0) entries.push(dr(await this.resolve.id('50804'), social))
     return entries
   }
 
   // 投资买入: Dr 投资资产 → Cr 现金/存款
   private async buildInvestmentBuy(input: JournalInput): Promise<BuiltEntry[]> {
-    const accSub = await this.getAccountSubjectId(input.accountId!)
-    const entries = [
-      dr(input.subjectId, input.amount, null, input.l3SubjectId),
-      cr(accSub, input.amount, input.accountId),
+    const accSub = await this.requireAccountSubject(input.accountId, '投资买入')
+    const amount = round2(input.amount)
+    return [
+      dr(input.subjectId, amount, null, input.l3SubjectId),
+      cr(accSub, amount, input.accountId),
     ]
-    if (input.l3SubjectId) {
-      const qty = input.quantity ?? 1
-      const unitCost = input.unitPrice ?? input.amount
-      await this.db.execute(
-        `INSERT INTO investment_lots (l3_subject_id, buy_date, quantity, unit_cost, remaining_qty, remaining_cost)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-        [input.l3SubjectId, input.txDate, qty, unitCost, qty, input.amount]
-      )
-    }
-    return entries
   }
 
-  // 投资卖出: Dr 现金 + 转回估值储备 → Cr 投资资产 + 收益
+  /**
+   * 投资卖出。
+   * JE-01: 估值储备回冲必须成对（dr 303 / cr 40201），两条都带 l3，
+   * 否则 `getValuationReserve` 看不见、借贷差恒等于 revAmt、每次卖都重复冲。
+   */
   private async buildInvestmentSell(input: JournalInput): Promise<BuiltEntry[]> {
+    const l3 = input.l3SubjectId
+    if (!l3) throw new Error('投资卖出必须指定投资账户（l3SubjectId）')
+
+    const { totalCost, totalQty } = await this.getLotSummary(l3)
+    if (!(totalQty > 0)) throw new Error('该投资没有可卖出的持仓（investment_lots 为空）')
+
+    const sellQty = input.quantity && input.quantity > 0 ? round2(input.quantity) : totalQty
+    if (sellQty > totalQty + BALANCE_TOLERANCE) {
+      throw new Error(`卖出数量 ${sellQty} 超过持仓 ${totalQty}`)
+    }
+
+    const sellRatio = sellQty / totalQty
+    const sellCost = round2(totalCost * sellRatio)
+    const reserveShare = round2((await this.getValuationReserve(l3)) * sellRatio)
+    const amount = round2(input.amount)
+    const accSub = await this.requireAccountSubject(input.accountId, '投资卖出')
+
+    const reserveId = await this.resolve.id('30300')
+    const gainSub = await this.resolve.id('40201')
     const entries: BuiltEntry[] = []
-    const accSub = await this.getAccountSubjectId(input.accountId!)
 
-    const { totalCost, totalQty } = await this.getLotSummary(input.l3SubjectId!)
-    const sellQty = input.quantity ?? totalQty
-    const sellRatio = totalQty > 0 ? sellQty / totalQty : 1
-    const sellCost = Math.round(totalCost * sellRatio * 100) / 100
-    const gain = Math.round((input.amount - sellCost) * 100) / 100
+    // 1) 储备回冲：成对写，且必须带 l3（否则下次卖出会重复回冲）
+    if (reserveShare > 0) {
+      entries.push(dr(reserveId, reserveShare, null, l3))
+      entries.push(cr(gainSub, reserveShare, null, l3))
+    } else if (reserveShare < 0) {
+      entries.push(cr(reserveId, -reserveShare, null, l3))
+      entries.push(dr(gainSub, -reserveShare, null, l3))
+    }
 
-    // Reverse valuation reserve
-    const reserveBalance = await this.getValuationReserve(input.l3SubjectId!)
-    const revAmt = Math.round(Math.abs(reserveBalance) * sellRatio * 100) / 100
-    const reserveId = await this.resolve.id(30300)
-    if (reserveBalance > 0 && revAmt > 0) entries.push(dr(reserveId, revAmt))
-    else if (reserveBalance < 0 && revAmt > 0) entries.push(cr(reserveId, revAmt))
+    // 2) 现金流入 + 投资资产按"账面价值"转出（成本 + 该笔对应的估值储备）
+    entries.push(dr(accSub, amount, input.accountId))
+    entries.push(cr(input.subjectId, round2(sellCost + reserveShare), null, l3))
 
-    // Cash in + asset out
-    entries.push(dr(accSub, input.amount, input.accountId))
-    entries.push(cr(input.subjectId, sellCost, null, input.l3SubjectId))
+    // 3) 处置损益（相对账面价值）
+    const gain = round2(amount - (sellCost + reserveShare))
+    if (gain > 0) entries.push(cr(gainSub, gain, null, l3))
+    else if (gain < 0) entries.push(dr(gainSub, -gain, null, l3))
 
-    // Gain / loss
-    const gainSub = await this.resolve.id(40201)
-    if (gain > 0) entries.push(cr(gainSub, gain, null, input.l3SubjectId))
-    else if (gain < 0) entries.push(dr(gainSub, -gain, null, input.l3SubjectId))
-
-    await this.reduceLots(input.l3SubjectId!, sellRatio)
     return entries
   }
 
-  // 估值调整: Dr/Cr 投资资产 ↔ Cr/Dr 公允价值变动储备
+  /**
+   * 估值调整。
+   * JE-04: 用「目标市值 − 当前账面价值（成本 + 已计提储备）」的**增量**，
+   * 不是「市值 − 原始成本」的累计差；增量 0 就不建交易。
+   */
   private async buildValuationAdjust(input: JournalInput): Promise<BuiltEntry[]> {
-    const { totalCost } = await this.getLotSummary(input.l3SubjectId!)
-    const diff = Math.round(((input.marketValue ?? input.amount) - totalCost) * 100) / 100
-    if (diff === 0) return []
+    const l3 = input.l3SubjectId
+    if (!l3) throw new Error('估值调整必须指定投资账户（l3SubjectId）')
 
-    const reserveId = await this.resolve.id(30300)
+    const { totalCost } = await this.getLotSummary(l3)
+    const reserve = await this.getValuationReserve(l3)
+    const bookValue = round2(totalCost + reserve)
+    const target = round2(input.marketValue ?? input.amount)
+    const diff = round2(target - bookValue)
+    if (Math.abs(diff) < BALANCE_TOLERANCE) return []
+
+    const reserveId = await this.resolve.id('30300')
     return diff > 0
-      ? [dr(input.subjectId, diff, null, input.l3SubjectId), cr(reserveId, diff, null, input.l3SubjectId)]
-      : [dr(reserveId, -diff, null, input.l3SubjectId), cr(input.subjectId, -diff, null, input.l3SubjectId)]
+      ? [dr(input.subjectId, diff, null, l3), cr(reserveId, diff, null, l3)]
+      : [dr(reserveId, -diff, null, l3), cr(input.subjectId, -diff, null, l3)]
   }
 
   // 借款: Dr 现金/存款 → Cr 负债科目
   private async buildLoanReceive(input: JournalInput): Promise<BuiltEntry[]> {
-    const accSub = await this.getAccountSubjectId(input.accountId!)
+    const accSub = await this.requireAccountSubject(input.accountId, '借款')
+    const amount = round2(input.amount)
     return [
-      dr(accSub, input.amount, input.accountId),
-      cr(input.subjectId, input.amount, null, input.l3SubjectId),
+      dr(accSub, amount, input.accountId),
+      cr(input.subjectId, amount, null, input.l3SubjectId),
     ]
   }
 
-  // 还贷: Dr 利息支出 + 负债减少 → Cr 现金/存款
+  /**
+   * 还贷: Dr 利息支出 + Dr 负债(本金) → Cr 现金/存款(本金+利息)
+   * JE-05: 本金缺省 = 还款总额 − 利息；三者不自洽直接抛错。
+   */
   private async buildLoanRepay(input: JournalInput): Promise<BuiltEntry[]> {
-    const interest = input.interestAmount ?? 0
-    const principal = input.principalAmount ?? input.amount
-    const accSub = await this.getAccountSubjectId(input.accountId!)
-    return [
-      dr(await this.resolve.id(50801), interest),
-      dr(input.subjectId, principal, null, input.l3SubjectId),
-      cr(accSub, interest + principal, input.accountId),
-    ]
+    const { principal, interest, total } = this.loanRepayPlan(input)
+    const accSub = await this.requireAccountSubject(input.accountId, '还款')
+    const entries: BuiltEntry[] = []
+    if (interest > 0) entries.push(dr(await this.resolve.id('50801'), interest))
+    entries.push(dr(input.subjectId, principal, null, input.l3SubjectId))
+    entries.push(cr(accSub, total, input.accountId))
+    return entries
+  }
+
+  private loanRepayPlan(input: JournalInput): { principal: number; interest: number; total: number } {
+    const interest = round2(input.interestAmount ?? 0)
+    if (interest < 0) throw new Error('利息不能为负')
+
+    const formAmount = round2(input.amount)
+    const explicitPrincipal = input.principalAmount != null && input.principalAmount > 0
+
+    if (explicitPrincipal) {
+      const principal = round2(input.principalAmount!)
+      const total = round2(principal + interest)
+      if (formAmount > 0 && Math.abs(formAmount - total) >= BALANCE_TOLERANCE) {
+        throw new Error(`还款金额不自洽：本金 ${principal} + 利息 ${interest} ≠ 还款总额 ${formAmount}`)
+      }
+      return { principal, interest, total }
+    }
+
+    if (!(formAmount > 0)) throw new Error('还款金额必须大于 0')
+    const principal = round2(formAmount - interest)
+    if (principal <= 0) throw new Error(`利息 ${interest} 不小于还款总额 ${formAmount}`)
+    return { principal, interest, total: formAmount }
   }
 
   // 预付摊提: Dr 当月费用 + 待摊费用 + 押金 → Cr 现金
   private async buildPrepaidAmortize(input: JournalInput): Promise<BuiltEntry[]> {
-    const deposit = input.depositAmount ?? 0
-    const prepaid = input.prepaidAmount ?? 0
-    const curExp = Math.round((input.amount - deposit - prepaid) * 100) / 100
-    const accSub = await this.getAccountSubjectId(input.accountId!)
-
-    // Create amortization schedule for future periods
-    if (prepaid > 0 && input.l3SubjectId) {
-      const months = await this.estimatePrepaidMonths(input)
-      if (months > 0) {
-        await this.db.insert(
-          `INSERT INTO amortization_schedules (transaction_id, l3_subject_id, total_amount, periods, amount_per_period, remaining_periods, start_date)
-           VALUES (?, ?, ?, ?, ?, ?, ?)`,
-          [0, input.l3SubjectId, prepaid, months, Math.round(prepaid / months * 100) / 100, months, input.txDate.slice(0, 7)]
-        )
-      }
+    const deposit = round2(input.depositAmount ?? 0)
+    const prepaid = round2(input.prepaidAmount ?? 0)
+    const total = round2(input.amount)
+    const curExp = round2(total - deposit - prepaid)
+    if (curExp < 0) {
+      throw new Error(`预付摊提拆分不自洽：待摊 ${prepaid} + 押金 ${deposit} > 支付总额 ${total}`)
     }
+    const accSub = await this.requireAccountSubject(input.accountId, '预付摊提')
 
-    return [
-      dr(input.subjectId, curExp, null, input.l3SubjectId),
-      dr(await this.resolve.id(14100), prepaid),
-      dr(await this.resolve.id(14200), deposit),
-      cr(accSub, input.amount, input.accountId),
-    ]
-  }
-
-  // 购置固定资产: Dr 固定资产 → Cr 现金/存款
-  private async buildAssetPurchase(input: JournalInput): Promise<BuiltEntry[]> {
-    const accSub = await this.getAccountSubjectId(input.accountId!)
-    const entries = [
-      dr(input.subjectId, input.amount, null, input.l3SubjectId),
-      cr(accSub, input.amount, input.accountId),
-    ]
-
-    // Auto-create fixed-asset account + depreciation config
-    if (input.depreciationMonths && input.depreciationMonths > 0) {
-      let assetAccountId = input.l3SubjectId
-
-      // If no existing account, create one for the fixed asset
-      if (!assetAccountId) {
-        const assetName = input.note || '固定资产'
-        const subjectCode = await this.accountRepo.getNextSubjectCode(input.subjectId)
-        assetAccountId = await this.accountRepo.create({
-          name: assetName,
-          subjectCode,
-          accountType: 'fixed_asset',
-          subjectId: input.subjectId,
-        })
-      }
-
-      const subject = await this.subjectRepo.findById(input.subjectId)
-      if (subject) {
-        const depCodeMap: Record<string, string> = {
-          '13101': '15101', '13102': '15102', '13103': '15103', '13104': '15104'
-        }
-        const depCode = depCodeMap[subject.code]
-        if (depCode) {
-          const depSubjId = await this.resolve.id(depCode)
-          const assetName = input.note || '固定资产'
-          await this.db.insert(
-            `INSERT INTO depreciation_configs (account_id, asset_name, original_value, residual_value, useful_months, method, depreciation_subject_id, start_date)
-             VALUES (?, ?, ?, ?, ?, 'straight_line', ?, ?)`,
-            [assetAccountId, assetName, input.amount, input.residualValue ?? 0,
-             input.depreciationMonths, depSubjId, input.txDate.slice(0, 7)]
-          )
-        }
-      }
-    }
+    const entries: BuiltEntry[] = []
+    if (curExp > 0) entries.push(dr(input.subjectId, curExp, null, input.l3SubjectId))
+    if (prepaid > 0) entries.push(dr(await this.resolve.id('14100'), prepaid, null, input.l3SubjectId))
+    if (deposit > 0) entries.push(dr(await this.resolve.id('14200'), deposit))
+    entries.push(cr(accSub, total, input.accountId))
     return entries
   }
 
-  // 资产处置: Dr 现金 + 累计折旧 ± 损益 → Cr 固定资产原值
+  // 购置固定资产: Dr 固定资产 → Cr 现金/存款（副作用见 persistAssetPurchaseSideEffects）
+  private async buildAssetPurchase(input: JournalInput): Promise<BuiltEntry[]> {
+    const accSub = await this.requireAccountSubject(input.accountId, '购置固定资产')
+    const amount = round2(input.amount)
+    return [
+      dr(input.subjectId, amount, null, input.l3SubjectId),
+      cr(accSub, amount, input.accountId),
+    ]
+  }
+
+  /**
+   * 资产处置: Dr 现金 + Dr 累计折旧 ± 损益 → Cr 固定资产原值
+   * JE-12: 累计折旧只取该资产账户名下的分录（l3 = 资产账户 id），不是整个 151xx 科目。
+   */
   private async buildAssetDispose(input: JournalInput): Promise<BuiltEntry[]> {
-    const proceeds = input.disposalProceeds ?? 0
-    const assetValue = input.amount
-    const depSubjId = await this.getDepreciationSubjectId(input.l3SubjectId!)
-    const depBalance = depSubjId ? await this.getSubjectBalance(depSubjId) : 0
-    const netBookValue = assetValue - depBalance
-    const loss = Math.round((netBookValue - proceeds) * 100) / 100
+    const l3 = input.l3SubjectId
+    if (!l3) throw new Error('资产处置必须指定资产账户（l3SubjectId）')
 
-    const accSub = input.accountId ? await this.getAccountSubjectId(input.accountId) : input.subjectId
-    const entries: BuiltEntry[] = []
+    const assetValue = round2(input.amount)
+    if (!(assetValue > 0)) throw new Error('资产原值必须大于 0')
 
-    if (proceeds > 0 && input.accountId) entries.push(dr(accSub, proceeds, input.accountId))
-    if (depBalance > 0 && depSubjId) entries.push(dr(depSubjId, depBalance, null, input.l3SubjectId))
-    if (loss > 0) entries.push(dr(await this.resolve.id(50703), loss))
+    const proceeds = round2(input.disposalProceeds ?? 0)
+    if (proceeds < 0) throw new Error('处置收款不能为负')
+    if (proceeds > 0 && !input.accountId) throw new Error('资产处置有收款时必须指定收款账户')
 
-    entries.push(cr(input.subjectId, assetValue, null, input.l3SubjectId))
-
-    if (loss < 0) entries.push(cr(await this.resolve.id(50703), -loss))
-
-    if (input.l3SubjectId) {
-      await this.db.execute(
-        'UPDATE depreciation_configs SET is_active = 0 WHERE account_id = ?', [input.l3SubjectId]
-      )
+    const depSubjId = await this.getDepreciationSubjectId(l3)
+    const depBalance = depSubjId ? await this.getAccumulatedDepreciation(depSubjId, l3) : 0
+    if (depBalance > assetValue + BALANCE_TOLERANCE) {
+      throw new Error(`该资产累计折旧 ${depBalance} 大于原值 ${assetValue}`)
     }
+
+    const netBookValue = round2(assetValue - depBalance)
+    const pnl = round2(proceeds - netBookValue) // >0 处置收益 / <0 处置损失
+
+    const entries: BuiltEntry[] = []
+    if (proceeds > 0 && input.accountId) {
+      entries.push(dr(await this.getAccountSubjectId(input.accountId), proceeds, input.accountId))
+    }
+    if (depBalance > 0 && depSubjId) entries.push(dr(depSubjId, depBalance, null, l3))
+    entries.push(cr(input.subjectId, assetValue, null, l3))
+
+    const pnlSub = await this.resolve.id('50703')
+    if (pnl > 0) entries.push(cr(pnlSub, pnl))
+    else if (pnl < 0) entries.push(dr(pnlSub, -pnl))
     return entries
   }
 
   // 信用卡消费: Dr 费用 → Cr 信用卡负债
   private async buildCreditCardSpend(input: JournalInput): Promise<BuiltEntry[]> {
-    const creditSub = await this.resolve.id(20100)
+    const creditSub = await this.resolve.id('20100')
+    const amount = round2(input.amount)
     return [
-      dr(input.subjectId, input.amount, null, input.l3SubjectId),
-      cr(creditSub, input.amount, input.accountId),
+      dr(input.subjectId, amount, null, input.l3SubjectId),
+      cr(creditSub, amount, input.accountId),
     ]
   }
 
   // 信用卡还款: Dr 信用卡负债 → Cr 现金/存款
   private async buildCreditCardRepay(input: JournalInput): Promise<BuiltEntry[]> {
-    const creditSub = await this.resolve.id(20100)
-    const accSub = await this.getAccountSubjectId(input.toAccountId!)
+    const creditSub = await this.resolve.id('20100')
+    const accSub = await this.requireAccountSubject(input.toAccountId, '信用卡还款（付款账户）')
+    const amount = round2(input.amount)
     return [
-      dr(creditSub, input.amount, input.accountId),
-      cr(accSub, input.amount, input.toAccountId),
+      dr(creditSub, amount, input.accountId),
+      cr(accSub, amount, input.toAccountId),
     ]
   }
 
-  // ---- Helpers ----
+  // ================================================================
+  // 持久化
+  // ================================================================
+
+  /**
+   * JE-03: 事务包装。sql.js 不支持嵌套 BEGIN —— 已经在外层事务里时直接复用，
+   * 由外层服务（recurring / setup）负责提交与回滚。
+   */
+  private async withTransaction<T>(fn: () => Promise<T>): Promise<T> {
+    const alreadyInTx = this.txDepth > 0 || (this.db as unknown as { inTransaction?: boolean }).inTransaction === true
+    if (alreadyInTx) return fn()
+
+    this.txDepth++
+    try {
+      return await this.db.transaction(fn)
+    } finally {
+      this.txDepth--
+    }
+  }
+
+  private async saveTransaction(input: JournalInput): Promise<number> {
+    return this.txRepo.create({
+      txType: input.txType,
+      txDate: assertFullDate(input.txDate),
+      amount: this.semanticAmount(input),
+      subjectId: input.subjectId,
+      l3SubjectId: input.l3SubjectId ?? null,
+      accountId: input.accountId ?? null,
+      toAccountId: input.toAccountId ?? null,
+      toSubjectId: input.toSubjectId ?? null,
+      note: input.note ?? null,
+    })
+  }
+
+  private async persistEntries(txId: number, entries: BuiltEntry[], entryDate: string): Promise<void> {
+    const date = assertFullDate(assertFullDate(fullDate(entryDate)))
+    for (const e of entries) {
+      await this.txRepo.insertJournalEntry({
+        transactionId: txId,
+        accountId: e.accountId ?? null,
+        subjectId: e.subjectId,
+        l3SubjectId: e.l3SubjectId ?? null,
+        direction: e.direction,
+        amount: round2(e.amount),
+        entryDate: date,
+      })
+    }
+  }
+
+  // ================================================================
+  // Helpers (全部只读)
+  // ================================================================
+
+  private async requireAccountSubject(
+    accountId: number | null | undefined,
+    scene: string,
+  ): Promise<number> {
+    if (!accountId) throw new Error(`${scene}必须指定资金账户`)
+    return this.getAccountSubjectId(accountId)
+  }
 
   private async getAccountSubjectId(accountId: number): Promise<number> {
     const account = await this.accountRepo.findById(accountId)
@@ -444,34 +1020,43 @@ export class JournalEntryBuilder {
     return account.subjectId
   }
 
+  /** 估值储备（30300）余额，贷方为正（与分录方向一致） */
   private async getValuationReserve(l3SubjectId: number): Promise<number> {
-    const reserveId = await this.resolve.id(30300)
-    const result = await this.db.queryOne<{bal: number | null}>(
+    const reserveId = await this.resolve.id('30300')
+    const result = await this.db.queryOne<{ bal: number | null }>(
       `SELECT SUM(CASE WHEN je.direction = 'credit' THEN je.amount ELSE -je.amount END) as bal
        FROM journal_entries je WHERE je.subject_id = ? AND je.l3_subject_id = ?`,
       [reserveId, l3SubjectId]
     )
-    return result?.bal ?? 0
+    return round2(result?.bal ?? 0)
   }
 
-  private async getDepreciationSubjectId(l3SubjectId: number): Promise<number | null> {
-    const account = await this.accountRepo.findById(l3SubjectId)
+  private async getDepreciationSubjectId(assetAccountId: number): Promise<number | null> {
+    const account = await this.accountRepo.findById(assetAccountId)
     if (!account) return null
     const subject = await this.subjectRepo.findById(account.subjectId)
     if (!subject) return null
-    const depCodeMap: Record<string, string> = {
-      '13101': '15101', '13102': '15102', '13103': '15103', '13104': '15104'
-    }
-    const depCode = depCodeMap[subject.code]
-    return depCode ? this.resolve.id(depCode) : null
+    const depCode = DEPRECIATION_SUBJECT_BY_ASSET_CODE[subject.code]
+    return depCode ? await this.resolve.id(depCode) : null
   }
 
-  private async getSubjectBalance(subjectId: number): Promise<number> {
-    const result = await this.db.queryOne<{bal: number | null}>(
-      `SELECT SUM(CASE WHEN direction = 'credit' THEN amount ELSE -amount END) as bal
-       FROM journal_entries WHERE subject_id = ?`, [subjectId]
-    )
-    return Math.abs(result?.bal ?? 0)
+  /** JE-12: 按「累计折旧科目 + 该资产账户」聚合，而不是整个 151xx */
+  private async getAccumulatedDepreciation(
+    depreciationSubjectId: number,
+    assetAccountId?: number | null,
+  ): Promise<number> {
+    const result = assetAccountId
+      ? await this.db.queryOne<{ bal: number | null }>(
+        `SELECT SUM(CASE WHEN direction = 'credit' THEN amount ELSE -amount END) as bal
+         FROM journal_entries WHERE subject_id = ? AND l3_subject_id = ?`,
+        [depreciationSubjectId, assetAccountId]
+      )
+      : await this.db.queryOne<{ bal: number | null }>(
+        `SELECT SUM(CASE WHEN direction = 'credit' THEN amount ELSE -amount END) as bal
+         FROM journal_entries WHERE subject_id = ?`,
+        [depreciationSubjectId]
+      )
+    return round2(Math.abs(result?.bal ?? 0))
   }
 
   private async getLotSummary(l3SubjectId: number): Promise<{ totalCost: number; totalQty: number }> {
@@ -480,10 +1065,15 @@ export class JournalEntryBuilder {
        FROM investment_lots WHERE l3_subject_id = ? AND remaining_qty > 0`,
       [l3SubjectId]
     )
-    return { totalCost: result?.cost ?? 0, totalQty: result?.qty ?? 0 }
+    return { totalCost: round2(result?.cost ?? 0), totalQty: round2(result?.qty ?? 0) }
   }
 
-  private async reduceLots(l3SubjectId: number, ratio: number): Promise<void> {
+  private async reduceLots(l3SubjectId: number, sellQuantity?: number): Promise<void> {
+    const { totalQty } = await this.getLotSummary(l3SubjectId)
+    if (!(totalQty > 0)) return
+    const sellQty = sellQuantity && sellQuantity > 0 ? Math.min(sellQuantity, totalQty) : totalQty
+    const ratio = Math.min(1, sellQty / totalQty)
+
     if (ratio >= 1) {
       await this.db.execute(
         'UPDATE investment_lots SET remaining_qty = 0, remaining_cost = 0 WHERE l3_subject_id = ?',
@@ -498,13 +1088,18 @@ export class JournalEntryBuilder {
     }
   }
 
-  /** Estimate prepaid months from adjacent form fields (heuristic) */
-  private async estimatePrepaidMonths(input: JournalInput): Promise<number> {
-    const prepaid = input.prepaidAmount ?? 0
-    const curExp = input.amount - (input.depositAmount ?? 0) - prepaid
-    if (curExp <= 0 || prepaid <= 0) return 0
-    // Each period ≈ current month's expense
+  /** 摊提期数估算：按"当期费用"倒推剩余期数，上限 24 期 */
+  private estimatePrepaidMonths(input: JournalInput): number {
+    const prepaid = round2(input.prepaidAmount ?? 0)
+    if (prepaid <= 0) return 0
+    const curExp = round2(input.amount - (input.depositAmount ?? 0) - prepaid)
+    if (curExp <= 0) return 12 // 只剩待摊、没有当期费用 → 默认按 12 期摊销
     const months = Math.round(prepaid / curExp)
-    return Math.max(1, Math.min(months, 24)) // cap at 24 months
+    return Math.max(1, Math.min(months, 24))
+  }
+
+  /** 已存在的历史日期用宽松模式：能解析就收敛，解析不了原样保留（只读用途） */
+  private safeDate(value: string | null | undefined): string {
+    try { return fullDate(value) } catch { return String(value ?? '') }
   }
 }

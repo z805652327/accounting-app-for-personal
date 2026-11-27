@@ -244,6 +244,11 @@ function formatAmount(n: number): string {
   return Math.abs(n).toFixed(2)
 }
 
+// 金额统一收口到分
+function round2(n: number): number {
+  return Math.round((n || 0) * 100) / 100
+}
+
 function isAboutToArchive(txDate: string): boolean {
   const d = new Date(txDate)
   const now = new Date()
@@ -267,7 +272,8 @@ function viewTx(tx: any) {
 onShow(async () => {
   try {
   await Promise.all([subjectStore.load(), accountStore.load()])
-  txStore.loadRecent()
+  // UI-11: 必须 await，否则下面遍历 recentTxns 时仍是空数组 → 标签永不显示
+  await txStore.loadRecent()
 
   const db = await getDatabase()
   // Attach tags to recent transactions for display
@@ -281,13 +287,14 @@ onShow(async () => {
   const calc = new BalanceCalculator(db)
   const balances = await calc.calculate(year, month)
 
-  incomeTotal.value = balances
+  // UI-11: 不能用 Math.max(0, …) 截断 —— 红冲/负收入会让当月收入虚高
+  incomeTotal.value = round2(balances
     .filter(b => b.subjectType === 'income')
-    .reduce((s, b) => s + Math.max(0, b.closingBalance), 0)
+    .reduce((s, b) => s + b.closingBalance, 0))
 
-  expenseTotal.value = balances
+  expenseTotal.value = round2(balances
     .filter(b => b.subjectType === 'expense')
-    .reduce((s, b) => s + Math.max(0, b.closingBalance), 0)
+    .reduce((s, b) => s + b.closingBalance, 0))
 
   const assetTotal = balances
     .filter(b => b.subjectType === 'asset')

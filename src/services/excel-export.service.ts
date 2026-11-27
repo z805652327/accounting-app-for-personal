@@ -1,6 +1,12 @@
 import type { IDatabase } from '@/database'
 import { TransactionRepository } from '@/repositories/transaction-repo'
-import { ReportGenerator } from './report-generator'
+import {
+  ReportGenerator,
+  type BalanceSheet,
+  type BalanceSheetItem,
+  type IncomeStatement,
+  type StatementRow,
+} from './report-generator'
 import { IndicatorService } from './indicator.service'
 
 export interface ExportOptions {
@@ -10,6 +16,66 @@ export interface ExportOptions {
   subjectId?: number
   accountId?: number
   txType?: string
+}
+
+/**
+ * 导出行结构（P2-2）：金额列只放**计入合计**的行，明细行/表头行把金额挪到第三列。
+ * 这样 Excel 里对金额列求和 === 合计行，不会重复计一次。
+ */
+function incomeRows(rows: StatementRow[]): any[][] {
+  return rows.map(r => (r.isHeader
+    ? [r.name, '', r.category]          // L1 表头：标题行，金额=子项合计，不计入
+    : [r.name, r.amount, r.category]))  // L2 明细 / 无子项的 L1：计入合计
+}
+
+/** 利润表导出行（金额列求和 === 收入合计 / 支出合计） */
+export function incomeStatementRows(stmt: IncomeStatement): any[][] {
+  return [
+    ['利润表', '', ''],
+    ['期间', stmt.period, ''],
+    ['', '', ''],
+    ['收入项目', '金额', '类别'],
+    ...incomeRows(stmt.incomes),
+    ['收入合计', stmt.totalIncome, ''],
+    ['', '', ''],
+    ['支出项目', '金额', '类别'],
+    ...incomeRows(stmt.expenses),
+    ['支出合计', stmt.totalExpense, ''],
+    ['', '', ''],
+    ['本月结余', stmt.netSurplus, ''],
+    ['固定支出', stmt.fixedExpense, ''],
+    ['弹性支出', stmt.variableExpense, ''],
+  ]
+}
+
+function balanceRows(rows: BalanceSheetItem[]): any[][] {
+  return rows.map(r => {
+    if (r.isGroup || r.level === 0) return [r.name, '', '']       // 分组标题
+    if (r.level === 1) return [r.name, r.amount, '']              // L1：计入合计
+    return [r.name, '', r.amount]                                 // L2 明细：金额挪到明细列，不进合计
+  })
+}
+
+/** 资产负债表导出行（金额列求和 === 资产合计 / 负债合计 / 净资产合计） */
+export function balanceSheetRows(bs: BalanceSheet): any[][] {
+  return [
+    ['资产负债表', '', ''],
+    ['日期', bs.date, ''],
+    ['', '', ''],
+    ['资产', '金额', '明细'],
+    ...balanceRows(bs.assets),
+    ['资产合计', bs.totalAssets, ''],
+    ['', '', ''],
+    ['负债', '金额', '明细'],
+    ...balanceRows(bs.liabilities),
+    ['负债合计', bs.totalLiabilities, ''],
+    ['', '', ''],
+    ['净资产', '金额', '明细'],
+    ...balanceRows(bs.equity),
+    ['净资产合计', bs.totalEquity, ''],
+    ['', '', ''],
+    ['平衡校验', bs.isBalanced ? '✓ 平衡' : '✗ 不平', ''],
+  ]
 }
 
 /**
@@ -74,52 +140,14 @@ export class ExcelExportService {
   async exportIncomeStatement(year: number, month: number): Promise<Uint8Array> {
     const gen = new ReportGenerator(this.db)
     const stmt = await gen.generateIncomeStatement(year, month)
-
-    const rows: any[][] = [
-      ['利润表', '', ''],
-      ['期间', stmt.period, ''],
-      ['', '', ''],
-      ['收入项目', '金额', ''],
-      ...stmt.incomes.map(i => [i.name, i.amount, '']),
-      ['收入合计', stmt.totalIncome, ''],
-      ['', '', ''],
-      ['支出项目', '金额', '类别'],
-      ...stmt.expenses.map(e => [e.name, e.amount, e.category]),
-      ['支出合计', stmt.totalExpense, ''],
-      ['', '', ''],
-      ['本月结余', stmt.netSurplus, ''],
-      ['固定支出', stmt.fixedExpense, ''],
-      ['弹性支出', stmt.variableExpense, ''],
-    ]
-
-    return this.buildXlsx('利润表', ['A', 'B', 'C'], rows)
+    return this.buildXlsx('利润表', ['A', 'B', 'C'], incomeStatementRows(stmt))
   }
 
   /** Export balance sheet as XLSX */
   async exportBalanceSheet(year: number, month: number): Promise<Uint8Array> {
     const gen = new ReportGenerator(this.db)
     const bs = await gen.generateBalanceSheet(year, month)
-
-    const rows: any[][] = [
-      ['资产负债表', '', ''],
-      ['日期', bs.date, ''],
-      ['', '', ''],
-      ['资产', '金额', ''],
-      ...bs.assets.map(a => [a.name, a.amount, '']),
-      ['资产合计', bs.totalAssets, ''],
-      ['', '', ''],
-      ['负债', '金额', ''],
-      ...bs.liabilities.map(l => [l.name, l.amount, '']),
-      ['负债合计', bs.totalLiabilities, ''],
-      ['', '', ''],
-      ['净资产', '金额', ''],
-      ...bs.equity.map(e => [e.name, e.amount, '']),
-      ['净资产合计', bs.totalEquity, ''],
-      ['', '', ''],
-      ['平衡校验', bs.isBalanced ? '✓ 平衡' : '✗ 不平', ''],
-    ]
-
-    return this.buildXlsx('资产负债表', ['A', 'B', 'C'], rows)
+    return this.buildXlsx('资产负债表', ['A', 'B', 'C'], balanceSheetRows(bs))
   }
 
   /** Export indicators as XLSX */

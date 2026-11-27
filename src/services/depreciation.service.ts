@@ -1,7 +1,7 @@
 import type { IDatabase } from '@/database'
 import type { DepreciationConfig, PendingItem } from '@/types'
 import { SubjectResolver } from './subject-resolver'
-import { todayStr, monthsBetween, addMonths } from '@/utils/format'
+import { todayStr, monthsBetween, addMonths, localDateString } from '@/utils/format'
 
 const DEP_COLS = `id, account_id as accountId, asset_name as assetName,
   original_value as originalValue, residual_value as residualValue,
@@ -9,8 +9,37 @@ const DEP_COLS = `id, account_id as accountId, asset_name as assetName,
   depreciation_subject_id as depreciationSubjectId, start_date as startDate,
   is_active as isActive, created_at as createdAt`
 
+const round2 = (n: number) => Math.round((n || 0) * 100) / 100
+/** 分录方向 */
+type Direction = 'debit' | 'credit'
+
+interface EntryRow {
+  subjectId: number
+  l3SubjectId: number | null
+  direction: Direction
+  amount: number
+}
+
+/** 单期计划：期次（1-based）、到期日（10 字符）、金额 */
+interface SchedulePeriod {
+  period: number
+  dueDate: string
+  amount: number
+}
+
+/**
+ * 固定资产折旧（直线法）。
+ *
+ * 责任边界：`depreciation_configs` 的写入归 WP-C（journal-entry-builder），本服务只读该表；
+ * 本服务负责「计提待办 → 生成分录」这条消费链。
+ *
+ * 金额口径（审查 A/P1）：**所有期次金额都由 `buildSchedule()` 一个公式产出**，
+ * `update()` 的返回值来自同一处；并且始终以「剩余可折旧额 = (原值−残值) − 已提累计」为硬上界，
+ * 中途修改 `useful_months` 也不会把累计折旧折过可折旧基数。
+ */
 export class DepreciationService {
   private resolve: SubjectResolver
+  private txDepth = 0
 
   constructor(private db: IDatabase) {
     this.resolve = new SubjectResolver(db)
@@ -37,157 +66,344 @@ export class DepreciationService {
     depreciationSubjectId: number
     startDate: string
   }): Promise<number> {
+    const startDate = localDateString(config.startDate) || todayStr()
     return this.db.insert(
       `INSERT INTO depreciation_configs
        (account_id, asset_name, original_value, residual_value, useful_months, method, depreciation_subject_id, start_date)
        VALUES (?, ?, ?, ?, ?, 'straight_line', ?, ?)`,
-      [config.accountId, config.assetName, config.originalValue,
-       config.residualValue, config.usefulMonths,
-       config.depreciationSubjectId, config.startDate]
+      [config.accountId, config.assetName, round2(config.originalValue),
+       round2(config.residualValue), config.usefulMonths,
+       config.depreciationSubjectId, startDate]
     )
   }
 
-  async update(id: number, data: { residualValue?: number; usefulMonths?: number; isActive?: boolean }): Promise<void> {
+  /**
+   * DP-03：修改参数时**必须保留**原 `is_active` —— 已终止的配置不能因为改参数而复活。
+   *
+   * 审查 A/P1：返回值必须与生成器实际使用的金额**同源** ——
+   * 这里直接复用 `nextPeriodAmount()`（= `buildSchedule()` 的首期金额），
+   * 不再另算一个 `remaining/monthsRemaining` 造成"两套月额"。
+   */
+  async update(
+    id: number,
+    data: { residualValue?: number; usefulMonths?: number; isActive?: boolean },
+    now: string = todayStr()
+  ): Promise<number> {
     const old = await this.findById(id)
     if (!old) throw new Error('折旧配置不存在')
 
-    const newResidual = data.residualValue ?? old.residualValue
+    const newResidual = round2(data.residualValue ?? old.residualValue)
     const newMonths = data.usefulMonths ?? old.usefulMonths
-    const monthsElapsed = monthsBetween(old.startDate, todayStr())
-    const monthsRemaining = newMonths - monthsElapsed
-    if (monthsRemaining < 1) throw new Error('剩余期限不足')
+    if (newResidual < 0) throw new Error('残值不能为负')
+    if (!(newMonths > 0)) throw new Error('使用月数必须大于 0')
 
-    const accumulatedDep = await this.getAccumulatedDepreciation(old.accountId)
-    const remainingValue = old.originalValue - accumulatedDep
-    const newMonthlyDep = (remainingValue - newResidual) / monthsRemaining
+    // DP-03: 未显式传 isActive 时沿用数据库里的值（而不是一律写 1）
+    const isActive = data.isActive !== undefined ? (data.isActive ? 1 : 0) : (old.isActive ? 1 : 0)
+
+    const monthsElapsed = monthsBetween(localDateString(old.startDate), localDateString(now))
+    const accumulated = await this.getAccumulatedDepreciation(old.accountId)
+    const total = round2(old.originalValue - newResidual)
+    const remainingDepreciable = round2(total - accumulated)
+
+    if (isActive === 1) {
+      if (newMonths - monthsElapsed < 1) throw new Error('剩余期限不足')
+      if (remainingDepreciable < 0) {
+        throw new Error(`残值 ¥${newResidual} 不能高于剩余可折旧额 ¥${round2(old.originalValue - accumulated)}`)
+      }
+    }
 
     await this.db.execute(
       `UPDATE depreciation_configs SET
         residual_value = ?, useful_months = ?, is_active = ?
        WHERE id = ?`,
-      [newResidual, newMonths, data.isActive !== undefined ? (data.isActive ? 1 : 0) : 1, id]
+      [newResidual, newMonths, isActive, id]
     )
+
+    // 改完之后，生成器下一期会用到的金额就是返回值（同一公式）
+    const updated = await this.findById(id)
+    if (!updated) return 0
+    return this.nextPeriodAmount(updated)
   }
 
+  /**
+   * DP-02: 提前终止。
+   *
+   * 分录必须自洽：`Dr 资产处置损益(50703) + Dr 累计折旧(151xx) = Cr 固定资产原值`。
+   * 冲销额 = 原值 − 已提累计折旧（账面净值），残值只是备忘，不单独入账 ——
+   * 旧实现用 `(原值 − 累计折旧) − 残值` 记损失，导致贷方比借方多出一个残值。
+   */
   async terminate(id: number): Promise<void> {
     const config = await this.findById(id)
     if (!config) throw new Error('折旧配置不存在')
-    const accumulated = await this.getAccumulatedDepreciation(config.accountId)
-    const netValue = config.originalValue - accumulated
-    const remainingValue = Math.round((netValue - config.residualValue) * 100) / 100
 
-    if (remainingValue > 0) {
-      await this.resolve.preload()
-      const assetInfo = await this.db.queryOne<{ subjectId: number; subjectCode: string }>(
-        'SELECT subject_id as subjectId, subject_code as subjectCode FROM accounts WHERE id = ?',
-        [config.accountId]
-      )
-      const depSubjId = await this.resolve.id(50703)
+    const originalValue = round2(config.originalValue)
+    const accumulated = Math.min(await this.getAccumulatedDepreciation(config.accountId), originalValue)
+    const bookValue = round2(originalValue - accumulated)
+    const assetSubjectId = await this.getAccountSubjectId(config.accountId)
+    const disposeLossSubjectId = await this.resolve.id(50703)
+    const entryDate = todayStr()
 
-      // Create a write-off transaction for the remaining book value
-      const txId = await this.db.insert(
-        `INSERT INTO transactions (tx_type, tx_date, amount, subject_id, l3_subject_id, account_id, note)
-         VALUES ('asset_dispose', ?, ?, ?, ?, ?, '提前终止折旧')`,
-        [todayStr(), remainingValue,
-         assetInfo?.subjectId ?? 0,
-         config.accountId, config.accountId]
-      )
-
-      // Dr: 资产处置损益(50703)  Cr: 固定资产
-      await this.db.insert(
-        `INSERT INTO journal_entries (transaction_id, account_id, subject_id, l3_subject_id, direction, amount, entry_date)
-         VALUES (?, NULL, ?, ?, 'debit', ?, ?)`,
-        [txId, depSubjId, config.accountId, remainingValue, todayStr()]
-      )
-      // Write off accumulated depreciation
-      if (accumulated > 0) {
-        await this.db.insert(
-          `INSERT INTO journal_entries (transaction_id, account_id, subject_id, l3_subject_id, direction, amount, entry_date)
-           VALUES (?, NULL, ?, ?, 'debit', ?, ?)`,
-          [txId, config.depreciationSubjectId, config.accountId, accumulated, todayStr()]
+    await this.withTransaction(async () => {
+      if (bookValue > 0 || accumulated > 0) {
+        const txId = await this.db.insert(
+          `INSERT INTO transactions (tx_type, tx_date, amount, subject_id, l3_subject_id, account_id, note)
+           VALUES ('asset_dispose', ?, ?, ?, ?, ?, ?)`,
+          [entryDate, bookValue, assetSubjectId, config.accountId, config.accountId,
+           `提前终止折旧：${config.assetName}`]
         )
+
+        if (bookValue > 0) {
+          // Dr: 资产处置损益（账面净值）
+          await this.insertEntry(txId, {
+            subjectId: disposeLossSubjectId,
+            l3SubjectId: config.accountId,
+            direction: 'debit',
+            amount: bookValue,
+          }, entryDate)
+        }
+        if (accumulated > 0) {
+          // Dr: 累计折旧（冲销已提部分）
+          await this.insertEntry(txId, {
+            subjectId: config.depreciationSubjectId,
+            l3SubjectId: config.accountId,
+            direction: 'debit',
+            amount: accumulated,
+          }, entryDate)
+        }
+        // Cr: 固定资产原值
+        await this.insertEntry(txId, {
+          subjectId: assetSubjectId,
+          l3SubjectId: config.accountId,
+          direction: 'credit',
+          amount: originalValue,
+        }, entryDate)
       }
-      // Credit the asset at original value
-      await this.db.insert(
-        `INSERT INTO journal_entries (transaction_id, account_id, subject_id, l3_subject_id, direction, amount, entry_date)
-         VALUES (?, NULL, ?, ?, 'credit', ?, ?)`,
-        [txId, assetInfo?.subjectId ?? 0, config.accountId, config.originalValue, todayStr()]
-      )
-    }
-    await this.db.execute('UPDATE depreciation_configs SET is_active = 0 WHERE id = ?', [id])
+
+      await this.db.execute('UPDATE depreciation_configs SET is_active = 0 WHERE id = ?', [id])
+    })
   }
 
-  async generatePendingItems(): Promise<PendingItem[]> {
+  /**
+   * DP-04 / DP-05：生成本期应计提的待办。
+   *
+   * - 期次上界 = `min(已过期月数, usefulMonths)`，且**只返回到期日 <= now 的期次**（审查 A/P2-1：
+   *   不再生成未来日期的期次，避免落下未来凭证）。
+   * - 每期金额由 `buildSchedule()` 计算：理论月额 → 末期倒挤 → 再夹「剩余可折旧额」上界，
+   *   所以累计折旧永远不会超过 `原值 − 残值`（即使中途改过 useful_months）。
+   * - `dueDate` 统一 10 字符 `YYYY-MM-DD`。
+   *
+   * @param now 可注入"今天"，默认本地当天（测试用）
+   */
+  async generatePendingItems(now: string = todayStr()): Promise<PendingItem[]> {
     await this.resolve.preload()
     const configs = await this.findAll()
-    const now = todayStr()
+    const today = localDateString(now)
     const items: PendingItem[] = []
 
     for (const cfg of configs) {
-      if (cfg.startDate > now) continue
-      const monthsElapsed = monthsBetween(cfg.startDate, now)
-      const monthsGenerated = await this.countGeneratedMonths(cfg.id)
-      if (monthsGenerated >= monthsElapsed) continue
-
-      for (let m = monthsGenerated; m < monthsElapsed; m++) {
-        const depDate = addMonths(cfg.startDate, m + 1)
-        const monthlyDep = Math.round((cfg.originalValue - cfg.residualValue) / cfg.usefulMonths * 100) / 100
+      const schedule = await this.buildSchedule(cfg, today)
+      for (const period of schedule) {
         items.push({
           id: 0,
           itemType: 'depreciation',
           referenceId: cfg.id,
-          description: cfg.assetName,
-          amount: monthlyDep,
-          dueDate: depDate,
+          description: `折旧：${cfg.assetName}`,
+          amount: period.amount,
+          dueDate: period.dueDate,
           isDone: false,
-          createdAt: now,
+          createdAt: today,
         })
       }
     }
     return items
   }
 
+  /**
+   * 计提单期折旧。
+   * DP-01: 贷方分录必须带 `l3_subject_id = 资产账户 id`，否则 getAccumulatedDepreciation 恒返回 0。
+   * DP-05: `dueDate` 落到 `entry_date` 前补成 10 字符。
+   */
   async executePending(item: PendingItem): Promise<void> {
     await this.resolve.preload()
     const config = await this.findById(item.referenceId)
     if (!config) throw new Error('折旧配置不存在')
+    if (!config.isActive) throw new Error('折旧配置已终止，无法继续计提')
 
+    const amount = round2(item.amount)
+    if (!(amount > 0)) throw new Error('折旧金额必须大于 0')
+
+    // 审查 A/P1：即使调用方传了过期/被改过的金额，也不能把累计折旧折过可折旧基数
+    const total = round2(config.originalValue - config.residualValue)
+    const accumulated = await this.getAccumulatedDepreciation(config.accountId)
+    const budget = round2(total - accumulated)
+    if (budget <= 0) throw new Error('该资产已提满折旧，无需继续计提')
+    if (amount > budget + 0.005) {
+      throw new Error(`本期折旧 ¥${amount} 超过剩余可折旧额 ¥${budget}，请重新生成待办`)
+    }
+
+    const entryDate = localDateString(item.dueDate)
     const depExpenseId = await this.resolve.id(50701)
-    const txId = await this.db.insert(
-      `INSERT INTO transactions (tx_type, tx_date, amount, subject_id, l3_subject_id, account_id, note)
-       VALUES ('expense', ?, ?, ?, ?, ?, '折旧：' || ?)`,
-      [item.dueDate, item.amount, depExpenseId, config.accountId, config.accountId, config.assetName]
-    )
 
-    // Dr: 折旧费(50701)  Cr: 累计折旧(151xx)
-    await this.db.insert(
-      `INSERT INTO journal_entries (transaction_id, account_id, subject_id, l3_subject_id, direction, amount, entry_date)
-       VALUES (?, NULL, ?, ?, 'debit', ?, ?)`,
-      [txId, depExpenseId, config.accountId, item.amount, item.dueDate]
-    )
-    await this.db.insert(
-      `INSERT INTO journal_entries (transaction_id, account_id, subject_id, l3_subject_id, direction, amount, entry_date)
-       VALUES (?, NULL, ?, NULL, 'credit', ?, ?)`,
-      [txId, config.depreciationSubjectId, item.amount, item.dueDate]
-    )
+    await this.withTransaction(async () => {
+      const txId = await this.db.insert(
+        `INSERT INTO transactions (tx_type, tx_date, amount, subject_id, l3_subject_id, account_id, note)
+         VALUES ('expense', ?, ?, ?, ?, ?, ?)`,
+        [entryDate, amount, depExpenseId, config.accountId, config.accountId,
+         `折旧：${config.assetName}`]
+      )
+
+      // Dr: 折旧费(50701)
+      await this.insertEntry(txId, {
+        subjectId: depExpenseId,
+        l3SubjectId: config.accountId,
+        direction: 'debit',
+        amount,
+      }, entryDate)
+      // Cr: 累计折旧(151xx) —— DP-01: l3 必须是资产账户 id
+      await this.insertEntry(txId, {
+        subjectId: config.depreciationSubjectId,
+        l3SubjectId: config.accountId,
+        direction: 'credit',
+        amount,
+      }, entryDate)
+    })
   }
 
-  private async getAccumulatedDepreciation(accountId: number): Promise<number> {
-    const result = await this.db.queryOne<{bal: number | null}>(
+  /** 某资产账户累计已提折旧（按 l3 = 资产账户 id 聚合，与 WP-C 的处置口径一致） */
+  async getAccumulatedDepreciation(accountId: number): Promise<number> {
+    const result = await this.db.queryOne<{ bal: number | null }>(
       `SELECT SUM(CASE WHEN direction = 'credit' THEN amount ELSE -amount END) as bal
        FROM journal_entries WHERE l3_subject_id = ? AND subject_id IN
        (SELECT id FROM accounting_subjects WHERE code LIKE '151%')`,
       [accountId]
     )
-    return Math.abs(result?.bal ?? 0)
+    return round2(Math.abs(result?.bal ?? 0))
   }
 
-  private async countGeneratedMonths(configId: number): Promise<number> {
-    const items = await this.db.queryOne<{cnt: number}>(
-      "SELECT COUNT(*) as cnt FROM pending_items WHERE item_type = 'depreciation' AND reference_id = ? AND is_done = 1",
+  /** 下一期的应提金额（= 生成器首期金额）；已提满或没有期次时返回 0 */
+  async nextPeriodAmount(cfg: DepreciationConfig, now: string = todayStr()): Promise<number> {
+    const schedule = await this.buildSchedule(cfg, localDateString(now), { ignoreDueDate: true })
+    return schedule.length > 0 ? schedule[0].amount : 0
+  }
+
+  // ── 内部工具 ────────────────────────────────────────────────
+
+  /**
+   * 唯一的期次金额算法（`update()` / `generatePendingItems()` / `nextPeriodAmount()` 共用）。
+   *
+   * 每期：理论月额（末期倒挤余数）→ 夹「剩余可折旧额」上界；预算耗尽即停止。
+   */
+  private async buildSchedule(
+    cfg: DepreciationConfig,
+    today: string,
+    opts: { ignoreDueDate?: boolean } = {}
+  ): Promise<SchedulePeriod[]> {
+    if (!cfg.isActive) return []
+
+    const months = Math.max(1, cfg.usefulMonths)
+    const start = localDateString(cfg.startDate)
+    if (!start || start > today) return []
+
+    const total = round2(cfg.originalValue - cfg.residualValue)
+    if (total <= 0) return []
+
+    // 硬上界：还剩多少可折旧额（含历史超额/改参数后的偏差）
+    const accumulated = await this.getAccumulatedDepreciation(cfg.accountId)
+    let budget = round2(total - accumulated)
+    if (budget <= 0) return []
+
+    const monthly = round2(total / months)
+    const handled = await this.handledPeriods(cfg, start)
+    const out: SchedulePeriod[] = []
+
+    for (let period = 1; period <= months; period++) {
+      const dueDate = addMonths(start, period)          // 10 字符
+      if (!opts.ignoreDueDate && dueDate > today) break  // P2-1: 不产生未来日期
+      if (handled.has(period)) continue
+
+      const theoretical = period >= months
+        ? round2(total - monthly * (months - 1))         // 末期倒挤余数
+        : monthly
+      const amount = round2(Math.min(theoretical, budget))  // 先夹上界，再收口
+      if (amount <= 0) break
+
+      out.push({ period, dueDate, amount })
+      budget = round2(budget - amount)
+    }
+    return out
+  }
+
+  /**
+   * 已被处理过的期次号。
+   * - 待办侧：`pending_items.is_done <> 0`（已执行 1 / 已忽略 -1）的到期日；
+   * - 账本侧：已经落过账的计提分录（`direction = 'credit'`，l3 = 资产账户）日期 ——
+   *   这样即使有人绕过 PendingService 直接 `executePending`，也不会重复生成。
+   */
+  private async handledPeriods(cfg: DepreciationConfig, startDate: string): Promise<Set<number>> {
+    const periods = new Set<number>()
+    const add = (dateish: string | null | undefined) => {
+      const due = localDateString(dateish || '')
+      if (!due) return
+      const period = monthsBetween(startDate, due)
+      if (period >= 1) periods.add(period)
+    }
+
+    const pendingRows = await this.db.query<{ dueDate: string }>(
+      `SELECT due_date as dueDate FROM pending_items
+       WHERE item_type = 'depreciation' AND reference_id = ? AND is_done <> 0`,
+      [cfg.id]
+    )
+    for (const row of pendingRows) add(row.dueDate)
+
+    const entryRows = await this.db.query<{ entryDate: string }>(
+      `SELECT entry_date as entryDate FROM journal_entries
+       WHERE l3_subject_id = ? AND subject_id = ? AND direction = 'credit'`,
+      [cfg.accountId, cfg.depreciationSubjectId]
+    )
+    for (const row of entryRows) add(row.entryDate)
+
+    return periods
+  }
+
+  /** 已被处理（已执行 1 / 已忽略 -1）的期次数 —— 报表/诊断口径 */
+  async countHandledPeriods(configId: number): Promise<number> {
+    const row = await this.db.queryOne<{ cnt: number }>(
+      `SELECT COUNT(*) as cnt FROM pending_items
+       WHERE item_type = 'depreciation' AND reference_id = ? AND is_done <> 0`,
       [configId]
     )
-    return items?.cnt ?? 0
+    return row?.cnt ?? 0
   }
 
+  private async getAccountSubjectId(accountId: number): Promise<number> {
+    const account = await this.db.queryOne<{ subjectId: number }>(
+      'SELECT subject_id as subjectId FROM accounts WHERE id = ?', [accountId]
+    )
+    if (!account) throw new Error(`资产账户 ${accountId} 不存在`)
+    if (!account.subjectId) throw new Error(`资产账户 ${accountId} 未绑定科目`)
+    return account.subjectId
+  }
+
+  private async insertEntry(txId: number, entry: EntryRow, entryDate: string): Promise<void> {
+    await this.db.insert(
+      `INSERT INTO journal_entries (transaction_id, account_id, subject_id, l3_subject_id, direction, amount, entry_date)
+       VALUES (?, NULL, ?, ?, ?, ?, ?)`,
+      [txId, entry.subjectId, entry.l3SubjectId, entry.direction, entry.amount, entryDate]
+    )
+  }
+
+  /** sql.js 不支持嵌套 BEGIN：已在外层事务里时直接复用（由外层负责提交/回滚） */
+  private async withTransaction<T>(fn: () => Promise<T>): Promise<T> {
+    const alreadyInTx =
+      this.txDepth > 0 ||
+      (this.db as unknown as { inTransaction?: boolean }).inTransaction === true
+    if (alreadyInTx) return fn()
+
+    this.txDepth++
+    try {
+      return await this.db.transaction(fn)
+    } finally {
+      this.txDepth--
+    }
+  }
 }

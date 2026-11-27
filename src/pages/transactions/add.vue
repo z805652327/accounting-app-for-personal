@@ -290,7 +290,9 @@ import { useAccountStore } from '@/stores/accounts'
 import { useTransactionStore } from '@/stores/transactions'
 import { getDatabase } from '@/database/factory'
 import { TransactionRepository } from '@/repositories/transaction-repo'
+import { submitTransactionForm } from './add-form'
 import type { AccountingSubject } from '@/types'
+import type { SideEffectWarning } from '@/services/journal-entry-builder'
 
 const subjectStore = useSubjectStore()
 const accountStore = useAccountStore()
@@ -568,55 +570,74 @@ function pickToAccount() {
   })
 }
 
-// Type-specific numeric fields — parsed from form strings
-const numericFields: Record<string, 'float' | 'int'> = {
-  grossAmount: 'float', taxAmount: 'float', socialAmount: 'float',
-  quantity: 'float', unitPrice: 'float',
-  interestAmount: 'float', principalAmount: 'float',
-  depositAmount: 'float', prepaidAmount: 'float',
-  depreciationMonths: 'int', residualValue: 'float',
-  disposalProceeds: 'float', originalCost: 'float', marketValue: 'float',
-}
+// Type-specific numeric fields are parsed inside `add-form.ts` (buildPayload)
 
-function buildPayload(): any {
-  const p: any = {
-    txType: type.value,
-    txDate: form.value.txDate,
-    amount: parseFloat(form.value.amount) || 0,
-    subjectId: form.value.subjectId || subjectStore.subjects.find(s => s.subjectType === 'expense' && s.level === 2)?.id || 0,
-    l3SubjectId: form.value.l3SubjectId,
-    accountId: form.value.accountId,
-    toAccountId: form.value.toAccountId,
-    note: form.value.note || null,
-    tagIds: form.value.tagIds.length > 0 ? form.value.tagIds : undefined,
-    splits: splitMode.value ? form.value.splits.map(s => ({ subjectId: s.subjectId, amount: parseFloat(s.amount) || 0 })) : undefined,
-  }
-  for (const [key, kind] of Object.entries(numericFields)) {
-    const raw = (form.value as any)[key]
-    if (raw !== '' && raw !== undefined) {
-      p[key] = kind === 'int' ? parseInt(raw) : parseFloat(raw)
-    }
-  }
-  if (form.value.disposalReason) p.disposalReason = form.value.disposalReason
-  return p
-}
+// 提交入口：校验 + 重复提交守卫都在 `add-form.ts`（UI-04..UI-06）。
+// saving 在成功后**不复位**，直到导航发生（navigated），避免 1 秒内双击记两笔。
+const navigated = ref(false)
 
 async function save() {
-  saving.value = true
-  try {
-    const payload = buildPayload()
-    if (isEdit.value) {
-      await txStore.updateTx(editId.value, payload)
-    } else {
-      await txStore.create(payload)
-    }
-    uni.showToast({ title: isEdit.value ? '修改成功' : '保存成功', icon: 'success' })
-    setTimeout(() => uni.navigateBack(), 1000)
-  } catch (e: any) {
-    uni.showToast({ title: '保存失败: ' + (e.message || e), icon: 'none' })
-  } finally {
-    saving.value = false
+  if (saving.value || navigated.value) return
+
+  // 编辑时 builder 可能返回"批次无法唯一归属"之类的告警（同时在 edit_history 留痕）。
+  // 必须让用户看见，否则不确定性只沉淀在日志里。
+  // 告警是结构化对象 { code, message }，不是中文句子 —— 别按文案做子串匹配。
+  let sideEffectWarnings: SideEffectWarning[] = []
+
+  const res = await submitTransactionForm({
+    form: form.value as any,
+    type: type.value,
+    splitMode: splitMode.value,
+    ctx: {
+      subjectIds: new Set(subjectStore.subjects.map(s => s.id)),
+      accountIds: new Set(accountStore.accounts.map(a => a.id)),
+    },
+    isSaving: () => saving.value,
+    setSaving: (v: boolean) => { saving.value = v },
+    submit: async (payload: any) => {
+      if (isEdit.value) {
+        const warnings = await txStore.updateTx(editId.value, payload)
+        sideEffectWarnings = warnings ?? []
+      } else {
+        sideEffectWarnings = []
+        await txStore.create(payload)
+      }
+    },
+  })
+
+  if (res.status === 'busy') return
+
+  if (res.status === 'invalid') {
+    const errs = res.errors || []
+    const title = errs.length > 1 ? `${errs[0]}（另有 ${errs.length - 1} 项）` : (errs[0] || '请检查表单')
+    uni.showToast({ title, icon: 'none' })
+    return
   }
+
+  if (res.status === 'error') {
+    // WP-C 在 builder 层主动抛的业务错（科目为空 / 分拆合计不一致 / 估值未变化 /
+    // 已归档不可改 / 卖出超持仓）必须原样展示，不能吞成通用文案。
+    const msg = String(res.message ?? '').trim() || '未知错误'
+    uni.showToast({ title: msg, icon: 'none', duration: 3000 })
+    return
+  }
+
+  // saved —— 保持 saving=true，直到导航完成才解锁
+  if (sideEffectWarnings.length > 0) {
+    // toast 空间有限，只给条数；完整内容进控制台 + 编辑历史
+    console.warn('[FinBook] 编辑后的待人工核对项：', sideEffectWarnings)
+    uni.showToast({
+      title: `已保存，但 ${sideEffectWarnings.length} 处投资批次需人工核对（见编辑历史）`,
+      icon: 'none',
+      duration: 4000,
+    })
+  } else {
+    uni.showToast({ title: isEdit.value ? '修改成功' : '保存成功', icon: 'success' })
+  }
+  setTimeout(() => {
+    navigated.value = true
+    uni.navigateBack()
+  }, 1000)
 }
 </script>
 

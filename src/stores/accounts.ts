@@ -3,6 +3,7 @@ import { ref } from 'vue'
 import { getDatabase } from '@/database/factory'
 import { AccountRepository, type AccountWithBalance } from '@/repositories/account-repo'
 import { SubjectResolver } from '@/services/subject-resolver'
+import { localDateString } from '@/utils/format'
 import type { Account, AccountType } from '@/types'
 
 export const useAccountStore = defineStore('accounts', () => {
@@ -58,15 +59,18 @@ export const useAccountStore = defineStore('accounts', () => {
       // Use last day of previous month so the balance appears as 期初 in reports
       const prevMonthEnd = new Date()
       prevMonthEnd.setDate(0)
-      const openingDate = prevMonthEnd.toISOString().slice(0, 10)
+      // 本地时区取日期；走 toISOString() 在 UTC+8 凌晨会差一天
+      const openingDate = localDateString(prevMonthEnd)
 
       const accDirection = isAsset ? 'debit' : 'credit'
       const equityDirection = isAsset ? 'credit' : 'debit'
 
+      // 期初余额不是现金流：用 'transfer'（非现金结转）而不是 income/expense，
+      // 否则现金流量表会把它算成经营活动流入。与 setup.service / 年末结账保持同一约定。
       const txId = await db.insert(
         `INSERT INTO transactions (tx_type, tx_date, amount, subject_id, account_id, note)
          VALUES (?, ?, ?, ?, ?, '期初余额')`,
-        [isAsset ? 'income' : 'expense', openingDate, absAmount, data.subjectId, id]
+        ['transfer', openingDate, absAmount, data.subjectId, id]
       )
       await db.insert(
         `INSERT INTO journal_entries (transaction_id, account_id, subject_id, direction, amount, entry_date)
