@@ -155,7 +155,7 @@ export function verifyPin(pin: string, record: PinRecord | null | undefined): bo
 
 export type PinState =
   | { enabled: false }
-  | { enabled: true; legacy: false; record: PinRecord }
+  | { enabled: true; legacy: false; record: PinRecord; corrupted?: boolean }
   | { enabled: true; legacy: true; plain: string }
 
 /** 读取当前 PIN 状态（优先哈希，回落旧的明文 app_pin） */
@@ -177,6 +177,16 @@ export async function readPinState(db: IDatabase): Promise<PinState> {
   const hash = map.get(PIN_HASH_KEY)
   const salt = map.get(PIN_SALT_KEY)
   if (hash && salt) return { enabled: true, legacy: false, record: { hash, salt } }
+
+  // 审查 E 的 P1：这里原来直接返回 enabled:false —— 于是删掉 salt（或 hash）一行就能
+  // 让应用锁凭空消失、直接进账本（fail-open）。现在改成 fail-closed：
+  // 只要残留任意一半，就保持锁定且任何输入都验不过，只能走「忘记密码」清数据。
+  if (hash || salt) {
+    return {
+      enabled: true, legacy: false, corrupted: true,
+      record: { hash: hash ?? '', salt: salt ?? '' },
+    }
+  }
 
   return { enabled: false }
 }
@@ -228,6 +238,8 @@ export async function verifyPinFromDb(db: IDatabase, input: string): Promise<boo
     if (ok) await upgradeLegacyPin(db, input)
     return ok
   }
+  // 记录残缺（只有 hash 或只有 salt）：fail-closed，任何输入都不放行
+  if (state.corrupted) return false
   return verifyPin(input, state.record)
 }
 

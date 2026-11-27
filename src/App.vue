@@ -1,14 +1,34 @@
 <template>
   <div style="height:100%;display:flex;flex-direction:column;">
-    <!-- UI-01 启动闸门：PIN 未通过之前不挂载 router-view，账目绝不会先渲染出来 -->
+    <!-- 审查 E 的 P0-2：落盘失败必须让用户看见。
+         否则用户继续记账（内存里有、磁盘上没），刷新/被杀进程即全丢，且毫无提示。 -->
+    <div v-if="saveFailed" class="save-banner">
+      <span class="save-banner-text">本地保存失败，最近的修改可能不会保留（存储空间或权限问题）</span>
+      <span class="save-banner-x" @click="saveFailed = false">✕</span>
+    </div>
+
+    <!-- UI-01 启动闸门。
+         审查 E 的 P0-1：这里必须是「只有 ready 才挂载 router-view」。
+         之前 locked 状态落进 `v-else`，账目会先渲染进 DOM —— 应用锁只是一层遮罩，
+         截图 / 最近任务缩略图 / 无障碍工具都能读到金额与备注。 -->
     <div v-if="status === 'booting'" class="boot-veil">
       <span class="boot-text">正在启动…</span>
+    </div>
+    <div v-else-if="status === 'locked'" class="boot-veil">
+      <span class="boot-text">请输入密码解锁</span>
     </div>
     <div v-else-if="status === 'locked-out'" class="boot-veil">
       <div class="boot-card">
         <div class="boot-title">应用已锁定</div>
         <div class="boot-desc">{{ FORGOT_PIN_HELP }}</div>
         <div class="boot-btn" @click="retryUnlock">重新输入密码</div>
+      </div>
+    </div>
+    <div v-else-if="status === 'error'" class="boot-veil">
+      <div class="boot-card">
+        <div class="boot-title">无法打开账本</div>
+        <div class="boot-desc">{{ bootError }}</div>
+        <div class="boot-btn" @click="retryBoot">重试</div>
       </div>
     </div>
     <template v-else>
@@ -34,7 +54,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, nextTick } from 'vue'
+import { ref, computed, nextTick, onUnmounted } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { useSubjectStore } from '@/stores/subjects'
 import { useAccountStore } from '@/stores/accounts'
@@ -63,9 +83,23 @@ function switchTab(i: number) {
   router.push(tabs[i].path)
 }
 
-type BootStatus = 'booting' | 'locked' | 'locked-out' | 'ready'
+type BootStatus = 'booting' | 'locked' | 'locked-out' | 'ready' | 'error'
 const status = ref<BootStatus>('booting')
+const bootError = ref('')
+const saveFailed = ref(false)
 let dbRef: IDatabase | null = null
+
+// 落盘失败事件由 sqlite-h5 / sqlite-capacitor 在写失败时派发（配额溢出、序列化失败等）。
+// 必须有人真的接住它，否则失败就是完全静默的。
+const onSaveFailed = () => { saveFailed.value = true }
+if (typeof window !== 'undefined') {
+  window.addEventListener('finbook:save-failed', onSaveFailed)
+}
+onUnmounted(() => {
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('finbook:save-failed', onSaveFailed)
+  }
+})
 
 function hideSplash() {
   try { (window as any).__hideSplash?.() } catch { /* noop */ }
@@ -125,11 +159,21 @@ async function bootstrap() {
     hideSplash()
 
     await initAfterUnlock(db)
-  } catch (e) {
+  } catch (e: any) {
+    // 审查 E 的 P2：快照损坏时 init() 抛的是"已停止启动以免覆盖原数据"，
+    // 这里若吞掉并进 ready，用户会看到一个空账本、还以为数据没了（更糟的是下一次写入会覆盖原文件）。
+    // 现在停在显式错误页，把原因摆出来，并允许重试。
     console.error('Init error:', e)
-    status.value = 'ready'
+    bootError.value = String(e?.message || e)
+    status.value = 'error'
     hideSplash()
   }
+}
+
+async function retryBoot() {
+  status.value = 'booting'
+  bootError.value = ''
+  await bootstrap()
 }
 
 async function retryUnlock() {
@@ -152,6 +196,14 @@ void bootstrap()
 </script>
 
 <style>
+.save-banner {
+  display: flex; align-items: center; gap: 8px;
+  background: #C44536; color: #FCFAF7;
+  padding: 8px 12px; font-size: 12px; line-height: 1.5;
+  font-family: system-ui, sans-serif;
+}
+.save-banner-text { flex: 1; }
+.save-banner-x { padding: 0 4px; cursor: pointer; opacity: .85; }
 .boot-veil {
   flex: 1; display: flex; align-items: center; justify-content: center;
   background: #F2EFE9; padding: 24px;
