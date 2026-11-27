@@ -145,14 +145,20 @@ export class TransactionRepository {
    * RP-02: 永久删除一条已软删除的交易及其所有从属数据。
    * - 守卫：只有已软删除（回收站里）的交易才能被物理删除，活跃交易必须先 softDelete。
    * - 级联：journal_entries / edit_history / transaction_tags /
-   *         split_transactions / amortization_schedules / pending_items
+   *         split_transactions / amortization_schedules / pending_items /
+   *         investment_lots / depreciation_configs
    * - 全部 DELETE 包在一个 db.transaction 里（任一步失败整体回滚）。
    * - 原先「归档交易先写冲回分录、随后又被自己删掉」的死代码已移除。
+   *
+   * 审查 C 的 P0-1：这里原先漏了 `investment_lots` 与 `depreciation_configs` ——
+   * 永久删除一笔投资买入后，持仓批次永久成孤儿，用户还能把不存在的持仓卖出去。
    */
   async permanentDelete(id: number): Promise<void> {
     const current = await this.findById(id)
     if (!current) throw new Error('交易不存在')
     if (!current.isDeleted) throw new Error('活跃交易不能永久删除，请先软删除')
+
+    const assetAccountId = current.l3SubjectId ?? null
 
     await this.db.transaction(async () => {
       // pending_items 通过 reference_id 间接指向 amortization_schedules，
@@ -163,6 +169,13 @@ export class TransactionRepository {
             AND reference_id IN (SELECT id FROM amortization_schedules WHERE transaction_id = ?)`,
         [id]
       )
+      // 投资批次：v3 起带 transaction_id，可精确清理
+      await this.db.execute('DELETE FROM investment_lots WHERE transaction_id = ?', [id])
+      // 折旧配置：表上没有 transaction_id，只能按「该资产账户」定位；
+      // 资产购置交易本身要被删掉，对应的折旧配置也必须一并消失（unique 约束下 1:1）
+      if (current.txType === 'asset_purchase' && assetAccountId) {
+        await this.db.execute('DELETE FROM depreciation_configs WHERE account_id = ?', [assetAccountId])
+      }
       await this.db.execute('DELETE FROM journal_entries WHERE transaction_id = ?', [id])
       await this.db.execute('DELETE FROM edit_history WHERE transaction_id = ?', [id])
       await this.db.execute('DELETE FROM transaction_tags WHERE transaction_id = ?', [id])

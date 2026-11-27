@@ -1020,12 +1020,18 @@ export class JournalEntryBuilder {
     return account.subjectId
   }
 
-  /** 估值储备（30300）余额，贷方为正（与分录方向一致） */
+  /**
+   * 估值储备（30300）余额，贷方为正（与分录方向一致）。
+   * 必须排除已软删除的交易 —— 否则删掉「估值调整」后储备仍被算进去，
+   * 卖出时会重复回冲，投资资产被冲成负数、收益虚增（审查 C 的 V1）。
+   */
   private async getValuationReserve(l3SubjectId: number): Promise<number> {
     const reserveId = await this.resolve.id('30300')
     const result = await this.db.queryOne<{ bal: number | null }>(
       `SELECT SUM(CASE WHEN je.direction = 'credit' THEN je.amount ELSE -je.amount END) as bal
-       FROM journal_entries je WHERE je.subject_id = ? AND je.l3_subject_id = ?`,
+       FROM journal_entries je
+       JOIN transactions t ON t.id = je.transaction_id AND t.is_deleted = 0
+       WHERE je.subject_id = ? AND je.l3_subject_id = ?`,
       [reserveId, l3SubjectId]
     )
     return round2(result?.bal ?? 0)
@@ -1040,29 +1046,50 @@ export class JournalEntryBuilder {
     return depCode ? await this.resolve.id(depCode) : null
   }
 
-  /** JE-12: 按「累计折旧科目 + 该资产账户」聚合，而不是整个 151xx */
+  /**
+   * JE-12: 按「累计折旧科目 + 该资产账户」聚合，而不是整个 151xx。
+   * 审查 C 的 P0-2：这里必须与报表口径一致地排除软删除交易，否则删掉一期折旧凭证后
+   * 处置资产会按"含已删凭证"的累计折旧去借 151xx → 累计折旧变借方、净值变负数、
+   * 资产负债表直接不平。
+   */
   private async getAccumulatedDepreciation(
     depreciationSubjectId: number,
     assetAccountId?: number | null,
   ): Promise<number> {
     const result = assetAccountId
       ? await this.db.queryOne<{ bal: number | null }>(
-        `SELECT SUM(CASE WHEN direction = 'credit' THEN amount ELSE -amount END) as bal
-         FROM journal_entries WHERE subject_id = ? AND l3_subject_id = ?`,
+        `SELECT SUM(CASE WHEN je.direction = 'credit' THEN je.amount ELSE -je.amount END) as bal
+         FROM journal_entries je
+         JOIN transactions t ON t.id = je.transaction_id AND t.is_deleted = 0
+         WHERE je.subject_id = ? AND je.l3_subject_id = ?`,
         [depreciationSubjectId, assetAccountId]
       )
       : await this.db.queryOne<{ bal: number | null }>(
-        `SELECT SUM(CASE WHEN direction = 'credit' THEN amount ELSE -amount END) as bal
-         FROM journal_entries WHERE subject_id = ?`,
+        `SELECT SUM(CASE WHEN je.direction = 'credit' THEN je.amount ELSE -je.amount END) as bal
+         FROM journal_entries je
+         JOIN transactions t ON t.id = je.transaction_id AND t.is_deleted = 0
+         WHERE je.subject_id = ?`,
         [depreciationSubjectId]
       )
     return round2(Math.abs(result?.bal ?? 0))
   }
 
+  /**
+   * 活跃持仓汇总。
+   * 审查 C 的 P0-1：批次必须跟交易生命周期走 —— 买入交易被软删后，它的批次不能再算作持仓，
+   * 否则用户能把"已经不存在的持仓"卖出去：现金凭空增加、投资资产被冲成负数、
+   * 凭空多出一笔投资收益，而资产负债表仍然显示平衡。
+   * 历史批次（v3 之前 `transaction_id IS NULL`）无处归属，按"有效"处理。
+   */
+  private static readonly ACTIVE_LOT = `(l.transaction_id IS NULL
+     OR l.transaction_id IN (SELECT id FROM transactions WHERE is_deleted = 0))`
+
   private async getLotSummary(l3SubjectId: number): Promise<{ totalCost: number; totalQty: number }> {
     const result = await this.db.queryOne<{ cost: number | null; qty: number | null }>(
-      `SELECT SUM(remaining_cost) as cost, SUM(remaining_qty) as qty
-       FROM investment_lots WHERE l3_subject_id = ? AND remaining_qty > 0`,
+      `SELECT SUM(l.remaining_cost) as cost, SUM(l.remaining_qty) as qty
+       FROM investment_lots l
+       WHERE l.l3_subject_id = ? AND l.remaining_qty > 0
+         AND ${JournalEntryBuilder.ACTIVE_LOT}`,
       [l3SubjectId]
     )
     return { totalCost: round2(result?.cost ?? 0), totalQty: round2(result?.qty ?? 0) }
@@ -1074,15 +1101,19 @@ export class JournalEntryBuilder {
     const sellQty = sellQuantity && sellQuantity > 0 ? Math.min(sellQuantity, totalQty) : totalQty
     const ratio = Math.min(1, sellQty / totalQty)
 
+    // 只冲减"活跃"批次（属于未删除交易的批次 + 无归属的历史批次），别动已删交易的批次
+    const scope = `l3_subject_id = ? AND remaining_qty > 0
+       AND (transaction_id IS NULL
+            OR transaction_id IN (SELECT id FROM transactions WHERE is_deleted = 0))`
     if (ratio >= 1) {
       await this.db.execute(
-        'UPDATE investment_lots SET remaining_qty = 0, remaining_cost = 0 WHERE l3_subject_id = ?',
+        `UPDATE investment_lots SET remaining_qty = 0, remaining_cost = 0 WHERE ${scope}`,
         [l3SubjectId]
       )
     } else {
       await this.db.execute(
         `UPDATE investment_lots SET remaining_qty = ROUND(remaining_qty * (1 - ?), 4),
-         remaining_cost = ROUND(remaining_cost * (1 - ?), 2) WHERE l3_subject_id = ?`,
+         remaining_cost = ROUND(remaining_cost * (1 - ?), 2) WHERE ${scope}`,
         [ratio, ratio, l3SubjectId]
       )
     }

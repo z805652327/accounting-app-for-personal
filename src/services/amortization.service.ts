@@ -27,9 +27,23 @@ export class AmortizationService {
     this.resolve = new SubjectResolver(db)
   }
 
+  /**
+   * 活跃摊销计划。
+   * 审查 C 的 P1：`amortization_schedules.transaction_id` 自 v2 起是真实交易 id，
+   * 所以必须排除「产生该计划的预付摊提交易已被软删」的计划 —— 否则预付款已经从账上消失，
+   * 却还在每月继续摊销，把 14100 待摊费用打成负数。
+   * 历史计划（transaction_id 为 0/NULL，v2 之前的坏数据）按"有效"处理，避免误伤。
+   */
   async findAll(): Promise<AmortizationSchedule[]> {
     return this.db.query<AmortizationSchedule>(
-      `SELECT ${AMORT_COLS} FROM amortization_schedules WHERE is_active = 1 ORDER BY start_date`
+      `SELECT ${AMORT_COLS} FROM amortization_schedules s
+       WHERE s.is_active = 1
+         AND (
+           s.transaction_id IS NULL
+           OR s.transaction_id = 0
+           OR s.transaction_id IN (SELECT id FROM transactions WHERE is_deleted = 0)
+         )
+       ORDER BY s.start_date`
     )
   }
 

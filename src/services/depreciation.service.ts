@@ -45,9 +45,31 @@ export class DepreciationService {
     this.resolve = new SubjectResolver(db)
   }
 
+  /**
+   * 活跃折旧配置。
+   * 审查 C 的 P1：`depreciation_configs` 没有 transaction_id，所以用 `EXISTS` 关联
+   * 「产生该配置的购置交易」判断其存续：资产购置交易被软删后，这台资产已经不在账上，
+   * 不能再继续计提（否则固定资产净值被折成负数，而报表仍显示平衡）。
+   * 找不到对应购置交易的历史配置按"有效"处理，避免误伤老数据。
+   */
   async findAll(): Promise<DepreciationConfig[]> {
     return this.db.query<DepreciationConfig>(
-      `SELECT ${DEP_COLS} FROM depreciation_configs WHERE is_active = 1 ORDER BY start_date`
+      `SELECT ${DEP_COLS} FROM depreciation_configs dc
+       WHERE dc.is_active = 1
+         AND (
+           EXISTS (
+             SELECT 1 FROM transactions t
+             WHERE t.l3_subject_id = dc.account_id
+               AND t.tx_type = 'asset_purchase'
+               AND t.is_deleted = 0
+           )
+           OR NOT EXISTS (
+             SELECT 1 FROM transactions t
+             WHERE t.l3_subject_id = dc.account_id
+               AND t.tx_type = 'asset_purchase'
+           )
+         )
+       ORDER BY dc.start_date`
     )
   }
 
@@ -269,11 +291,17 @@ export class DepreciationService {
     })
   }
 
-  /** 某资产账户累计已提折旧（按 l3 = 资产账户 id 聚合，与 WP-C 的处置口径一致） */
+  /**
+   * 某资产账户累计已提折旧（按 l3 = 资产账户 id 聚合，与 WP-C 的处置口径一致）。
+   * 审查 C 的 P0-2：必须排除软删除的折旧凭证，否则与报表口径（BalanceCalculator 排除软删）
+   * 打架 —— 删掉一期折旧后处置资产会多借累计折旧，导致资产负债表不平、固定资产净值为负。
+   */
   async getAccumulatedDepreciation(accountId: number): Promise<number> {
     const result = await this.db.queryOne<{ bal: number | null }>(
-      `SELECT SUM(CASE WHEN direction = 'credit' THEN amount ELSE -amount END) as bal
-       FROM journal_entries WHERE l3_subject_id = ? AND subject_id IN
+      `SELECT SUM(CASE WHEN je.direction = 'credit' THEN je.amount ELSE -je.amount END) as bal
+       FROM journal_entries je
+       JOIN transactions t ON t.id = je.transaction_id AND t.is_deleted = 0
+       WHERE je.l3_subject_id = ? AND je.subject_id IN
        (SELECT id FROM accounting_subjects WHERE code LIKE '151%')`,
       [accountId]
     )
@@ -356,8 +384,9 @@ export class DepreciationService {
     for (const row of pendingRows) add(row.dueDate)
 
     const entryRows = await this.db.query<{ entryDate: string }>(
-      `SELECT entry_date as entryDate FROM journal_entries
-       WHERE l3_subject_id = ? AND subject_id = ? AND direction = 'credit'`,
+      `SELECT je.entry_date as entryDate FROM journal_entries je
+       JOIN transactions t ON t.id = je.transaction_id AND t.is_deleted = 0
+       WHERE je.l3_subject_id = ? AND je.subject_id = ? AND je.direction = 'credit'`,
       [cfg.accountId, cfg.depreciationSubjectId]
     )
     for (const row of entryRows) add(row.entryDate)
