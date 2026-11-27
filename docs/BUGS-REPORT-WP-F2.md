@@ -161,4 +161,30 @@ WP-F1 把应用锁从明文 `app_pin` 迁到 `app_pin_hash` + `app_pin_salt` 后
 - P0：应用锁不挡视图（`App.vue`）、落盘失败静默（`database/*`、全局 UI）—— 未改。
 - P1：PIN 单轮 SHA-256 可穷举、`readPinState` fail-open（`stores/security.ts`）—— 未改。
 - P1：Electron 裸 SQL 桥 / DevTools / CSP（`build/`、`electron/`）—— 属 task-11。
-- P2：`xmlEscape` 不清控制字符导致 XLSX 打不开 —— 在 `excel-export.service.ts` 内，但本轮 5 项未包含，未改（建议下一轮顺手补）。
+- ~~P2：`xmlEscape` 不清控制字符导致 XLSX 打不开~~ **已修（task-16 / E-3）**：见 §8。
+
+---
+
+## 8. 追加：XLSX 非法控制字符清理（task-16 / E-3）
+
+REVIEW-E P2：备注里含 `\x01\x08` 时，`xmlEscape` 只转 `& < > "`，控制字符原样写进 XML →
+`xml.etree` 报 `not well-formed (invalid token)`，整份报表打不开。
+
+**改法**（`src/services/excel-export.service.ts`）：
+
+- 新增并导出 `stripInvalidXmlChars()`：按**码点**遍历（`for...of`），只保留 XML 1.0 合法字符
+  （`\t \n \r`、`0x20-0xD7FF`、`0xE000-0xFFFD`、`0x10000-0x10FFFF`）；
+  剔除 `0x00-0x08`、`0x0B`、`0x0C`、`0x0E-0x1F`、`0x7F`、`FFFE/FFFF` 与孤立代理项；emoji 代理对原样保留。
+- `xmlEscape()` 改为「先清洗 → 再转义」，XLSX 的所有单元格/表名都走它。
+- 新增并导出 `stripInvalidCsvChars()`：CSV 侧同样剔除这些码点，但**保留 `\t \n \r`**（由 `escapeCsv` 的加引号逻辑保护），公式中和逻辑不变。
+
+**测试**（`src/__tests__/WF2-export-xml.test.ts`，11 条）：
+
+- 纯函数：控制字符剔除、`\t \n \r` 保留、中文/emoji 保留、孤立代理项丢弃、`FFFE/FFFF` 剔除；
+- 端到端 XLSX：先断言**脏字符确实进了库**（`expect(stored.note).toContain('\x01')`），再断言产物里
+  无任何 XML 非法码点、无 `0x00-0x08` 原始字节、`& < >` 正确转义、`<Cell>`/`<Row>` 成对、根元素闭合；
+- 多行脏备注（5 条不同控制字符）也 well-formed；合法换行/制表/emoji 不被误删；
+- CSV：控制字符被剔除后列数仍为 7、行数不变；含 `\n` 的值仍被引号包裹（不拆行）；公式中和前缀 `'` 仍在。
+
+> 说明：`sql.js` 的字符串绑定在 **NUL 处截断**（`0x00` 存不进 DB），所以端到端用例从 `0x01` 起；
+> `0x00` 由纯函数用例覆盖。这一点也解释了为什么历史脏数据里几乎见不到 `\x00`。

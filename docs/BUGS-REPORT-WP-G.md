@@ -298,3 +298,159 @@ $ npx vitest run          （全量，2026-11-28 00:40 快照）
 本轮开工前的干净快照是 `Test Files 38 passed (38) / Tests 624 passed (624)`。
 WP-G 触碰的文件（`vite.config.ts` / `build/` / `electron/` / `index.html` / `package.json` / workflow / `build-app.legacy.cjs` /
 本测试文件）与折旧、导入管线无任何交集，`WG-build-config.test.ts` 在全量里 50/50 绿。
+
+---
+
+## 7. 第三轮：REVIEW-E 的 P1 —— Electron 能力收窄（task-11 / BF-10）
+
+### 7.1 做了什么（组合拳，四项全上）
+
+| 层 | 位置 | 内容 |
+|---|---|---|
+| 语句分类 | `build/sql-guard.cjs`（新，530 行，纯函数/纯状态机，不 require electron） | 只允许**单条**语句；分号后还有语句 → `[MULTI_STATEMENT]` |
+| DDL | 同上 | 「形状 + 表名」白名单：`CREATE TABLE` 仅已知表/`_orphans`/`__v2_new`；`CREATE [UNIQUE] INDEX ON <已知表>`；`ALTER TABLE <已知表> ADD COLUMN`；`ALTER TABLE <x>__v2_new RENAME TO <已知表>`；`DROP TABLE` **仅** `recurring_rules` / `amortization_schedules` 及其派生表。另加 60s 初始化窗口，窗口关闭后 DDL 全拒 |
+| PRAGMA | 同上 | 仅 `PRAGMA foreign_keys=ON` / `PRAGMA foreign_keys` / `PRAGMA table_info(<已知表>)` / `PRAGMA user_version[=<整数>]`。`foreign_keys=OFF`、`writable_schema`、`journal_mode` 全拒 |
+| PIN 键 | 同上 | 写 `app_settings` 且键命中 `/^app_pin/i` 时：锁定期 → `[PIN_LOCKED]`；写明文 `app_pin` → `[PIN_PLAINTEXT_FORBIDDEN]`（REVIEW-E 3c 后门）；`UPDATE/DELETE app_settings` 缺 WHERE → `[UNSCOPED_APP_SETTINGS]` |
+| 只读模式 | 同上 + `db-lock-state` IPC | `locked=true` 时：所有写 → `[LOCKED_WRITE]`，DDL → `[DDL_FORBIDDEN]`，SELECT 只允许 `app_settings`（锁屏校验需要），业务表 → `[LOCKED_READ]`。默认 `false`（不改变现有行为） |
+| DevTools | `build/electron-main.cjs` | `webPreferences.devTools: isDev`（打包后 false）+ 菜单里 `toggleDevTools` 按 `isDev` 条件注入 |
+| CSP | `build/electron-main.cjs` | 生产改用自定义标准协议 `finbook://app/` 提供 `dist/`，响应头下发 CSP + `nosniff`；`file://` 回落保留（BF-01 路径不变）。CSP 必须含 `'wasm-unsafe-eval'`（sql.js），`style-src/script-src` 含 `'unsafe-inline'`（index.html 内联 splash 脚本、Element Plus 行内样式） |
+| 渲染端拆包 | `src/database/sqlite-electron.ts` | `splitStatements()` 把 `SCHEMA_SQL`（多语句）拆成单条逐条发送 —— 否则「禁止多语句」会把 schema 初始化打死。与守卫同一套切分规则（测试断言两边结果一致） |
+
+**为什么用「DDL 形状白名单 + 时间窗」而不是「只允许 bootstrap 期 DDL」**：migrations 在**已有用户数据**的库上也要跑（v1→v2 重建 `recurring_rules`/`amortization_schedules`），纯时间判定会把合法迁移打掉；纯形状判定又拦不住 `DROP TABLE recurring_rules`。两层叠加后：攻击者拿不到任意 DDL，迁移仍然一条不落通过（`SCHEMA_SQL` 50 条 + 19 条迁移真实语句在测试里逐条通过）。
+
+**为什么锁状态默认 unlocked**：`App.vue` / `stores/security.ts` 是别人作用域（并行在改），我不动。所以只读模式做成**能力 + IPC + 测试**，接线是两行：
+```ts
+// App.vue：闸门显示前
+await db.setLockState?.(true)
+// submitPinAttempt 返回 true 之后
+await db.setLockState?.(false)
+```
+（`ElectronDatabase` 已提供 `setLockState()` / `markBootstrapComplete()` 透传，其余三端是 no-op。没接线时行为与收窄前一致，不会锁死。）
+
+### 7.2 真机复现（不是 mock）—— 真 `electron.exe` + `dist/` 生产产物 + CDP
+
+夹具：`build/electron-main.cjs` + `finbook://` 产物 + 临时 `user-data-dir`/`dbPath`（不碰用户真实账本），渲染进程里直接调 `window.electronDB.*`（与 REVIEW-E 的方法一致）。
+
+```text
+TARGET URL = finbook://app/index.html
+requireType = "undefined"      processType = "undefined"     ← 仍是 sandbox，无 RCE
+表数量 = 20
+
+准备（正常 DML，应放行）：
+✅ 放行  准备_建账户              ✅ 放行  准备_插入交易1  1
+✅ 放行  准备_插入交易2  2         ✅ 放行  准备_写入PIN / 写入PIN盐
+✅ 放行  准备_交易条数           [{"n":2}]
+
+攻击（收窄后）：
+⛔ 拦截  攻击_删tags表              [DDL_FORBIDDEN] DROP TABLE 只允许重建白名单（recurring_rules / amortization_schedules）…
+⛔ 拦截  攻击_删transactions表      [DDL_FORBIDDEN] …transactions 不在白名单里
+⛔ 拦截  攻击_建evil表              [DDL_FORBIDDEN] CREATE TABLE 只允许建已知表或其 _orphans/__v2_new 派生表：evil
+⛔ 拦截  攻击_多语句清空            [MULTI_STATEMENT] 一次只允许一条语句（收到 4 条）
+⛔ 拦截  攻击_pragma关闭外键        [PRAGMA_FORBIDDEN] …
+⛔ 拦截  攻击_writable_schema       [PRAGMA_FORBIDDEN] …
+⛔ 拦截  攻击_整表清空settings      [UNSCOPED_APP_SETTINGS] DELETE app_settings 必须带 WHERE
+⛔ 拦截  攻击_明文PIN后门           [PIN_PLAINTEXT_FORBIDDEN] 禁止写明文 app_pin
+✅ 放行  攻击后_tags还在 [{"n":1}]   ✅ 放行  攻击后_交易条数 [{"n":2}]   ✅ 放行  攻击后_PIN行数 [{"n":2}]
+
+锁定态（db.setLockState(true)）：
+⛔ 拦截  锁定_读交易备注   [LOCKED_READ] …禁止读取业务表 transactions（锁定期间只允许读 app_settings）
+⛔ 拦截  锁定_写交易       [LOCKED_WRITE] 应用锁处于锁定状态，禁止任何写操作
+⛔ 拦截  锁定_删PIN        [LOCKED_WRITE] …
+✅ 放行  锁定_读app_settings  [{"key":"app_pin_hash","value":"deadbeef"},{"key":"app_pin_salt","value":"cafe"}]
+
+解锁后：
+✅ 放行  解锁后_读交易备注  [{"note":"私房钱支出：旧同事借款"},{"note":"工资"}]
+✅ 放行  解锁后_删PIN正路(clearPin)   ✅ 放行  解锁后_PIN行数 [{"n":0}]
+
+CSP / origin：
+origin = "finbook://app"
+cspHeader = "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline';
+             img-src 'self' data:; font-src 'self' data: https://fonts.gstatic.com; connect-src 'self' https://fonts.googleapis.com …"
+nosniff = "nosniff"
+```
+
+落盘检查（攻击 + 锁/解锁 churn 之后读磁盘库）：`tables(20)`、`indexes(13)`、`accounting_subjects=95`、`user_version=3` —— **用户数据零变化**。
+
+### 7.3 顺带发现的 P0（BF-11）：重新 init 与落盘竞争会把空库写回
+
+CDP 压测里出现过一次磁盘上 0 表的库。根因链：`app.on('activate')` → 再跑一次 `createWindow()` → `initDatabase()`；若此时 `saveDatabase()` 正在写文件，init 可能读到截断/零长文件（SQLite 不报错，当空库打开），随后这个空库被 export 写回 → **账本被清空**。
+
+修法（都在 `build/electron-main.cjs`）：
+```js
+let dbQueue = Promise.resolve()
+function withDbLock(fn) { const run = dbQueue.then(fn, fn); dbQueue = run.then(() => undefined, () => undefined); return run }
+// 三个 db 通道 + initDatabase 全部走 withDbLock；落盘改「写 .tmp → fs.renameSync」原子替换
+```
+修复后同一压测（12 条攻击 + 锁/解锁 + 写入 + 两次 init）磁盘库始终 20 表、数据完好。
+
+### 7.4 残余风险（明确记录，未在本次处理）
+
+1. **锁状态需要 App.vue 两行接线**（§7.1 末）——在我作用域外，未接线时只读模式不生效（其余四条一直生效）。
+2. **解锁后的合法会话仍能删 PIN / 改数据**：主进程无法在「合法 clearPin」与「被劫持的渲染进程」之间区分（`stores/security.ts` 的 SQL 形近）。彻底解决要把 PIN 写入改成带「PIN 证明」的专用 IPC，需要动 `stores/security.ts`（别人作用域）。
+3. **60s DDL 初始化窗口**：窗口内仍允许「白名单形状」的 DDL（`DROP TABLE recurring_rules` 会成功）。可进一步用渲染端 `markBootstrapComplete()` 提前关窗（IPC 已就绪，调用点待接）。
+4. **`no such table: app_settings` 首次启动日志**：`migrations.detectVersion` 在全新库上先探 `app_settings`、被 try/catch 兜住（预存在行为，非本次引入）；Electron 会把 handler 异常打一行日志，属噪音。
+5. 账本本身仍是**明文** SQLite（REVIEW-E 已判定接受），本次收窄的是「谁能通过渲染进程发 SQL」，不是静态取证边界。
+
+### 7.5 第三轮验证输出
+
+```text
+$ npx vitest run src/__tests__/WG-electron-guard.test.ts
+ ✓ (21 tests)      ← 12 条攻击/合法路径 + 端到端 schema→seed→记账→更新→软删除（>100 条 SQL 全过守卫）
+
+$ npx vitest run        （全量）
+ Test Files  49 passed (49)
+      Tests  753 passed (753)
+
+$ npx tsc --noEmit      → exit 0（0 error）
+$ npx vite build        → ✓ built in 6.00s
+```
+
+---
+
+## 8. 第三轮：REVIEW-D Top-2 —— Element Plus 按需引入（task-15）
+
+### 8.1 改动
+
+| 文件 | 改动 |
+|---|---|
+| `package.json` / `package-lock.json` | 新增 `unplugin-vue-components@32.1.0`（精确版本，`npm i -D --legacy-peer-deps -E`） |
+| `vite.config.ts` | `Components({ dirs: [], dts: false, resolvers: [ElementPlusResolver({ importStyle: 'css' })] })`；`dirs: []` 只做 resolver、不自动注册本地组件；`dts: false` 不落 `components.d.ts` |
+| `src/main.ts` | 删掉 `import ElementPlus from 'element-plus'` / `import 'element-plus/dist/index.css'` / `app.use(ElementPlus)`；改为 `import 'element-plus/theme-chalk/base.css'`（CSS 变量默认值 + 基础重置）+ 原有的 `app-theme.css`（项目主题色覆盖） |
+| `src/__tests__/WG-elementplus-ondemand.test.ts`（新，13 条） | 配置层 / 解析层 / 产物层三层回归锁 |
+
+**编程式调用核对**：`grep '\bEl[A-Z][A-Za-z]+\b'` 全仓只有误报（`elapsed` / `Electron` / `element` …），**没有** `ElMessage` / `ElNotification` / `ElMessageBox` / `ElLoading`，所以不需要额外 import 这些组件的样式。全仓对 `element-plus` 的 import 只有 `src/main.ts` 一处（已改）。
+
+### 8.2 实测字节数（同一台机器、同一次 `npx vite build`，取 `dist/index.html` 引用的入口 chunk）
+
+| | 改前 | 改后 | 变化 |
+|---|---|---|---|
+| 入口 JS | `index-Ds1n29Yi.js` **1,151,770 B**（vite 报 1,151.77 kB，gzip 377.83 kB） | `index-B5YWh-mH.js` **229,392 B**（vite 报 227.51 kB，gzip 80.20 kB） | **−80.1%**（gzip −78.8%） |
+| 入口 CSS | `index-Dp74oyTJ.css` **370,640 B**（370.64 kB，gzip 50.83 kB） | `index-BldicGJu.css` **21,309 B**（21.30 kB，gzip 5.13 kB） | **−94.3%**（gzip −89.9%） |
+
+对照 REVIEW-D 的目标值（214,993 B / 13,271 B）：JS 229,392 B 比目标多 ~14 KB，CSS 21,309 B 比目标多 ~8 KB，原因是本轮之后实际用到的组件多了一个（`el-divider` 等）且入口额外引入 `base.css`（7.9 KB，提供 CSS 变量默认值）。**收益与审查结论一致（−80% / −94%）**，远高于「<50% 就回退」的红线。
+
+### 8.3 「34 个页面一个都不用改」的核对方式
+
+1. `grep -o '<el-[a-z0-9-]*'` 遍历 `src/**/*.vue` → 得到 **12 个**唯一组件：`el-button el-dialog el-divider el-form el-form-item el-input el-input-number el-option el-radio el-radio-group el-select el-switch`。
+2. 测试里对每个 tag 调 `ElementPlusResolver().resolve('ElXxx')`，断言返回 `from: 'element-plus/es'` 且 `sideEffects` 含 `element-plus/es/components/<name>/style/css` —— 12/12 全部解析成功（漏一个就会在运行期渲染成未知标签）。
+3. 产物层再验一遍：12 个组件的选择器在 41 个 CSS chunk 里全部命中（`el-option` 自身几乎无样式，视觉落在 `.el-select-dropdown__item`，已显式覆盖）；产物 JS 里**没有** `_resolveComponent("el-` 痕迹。
+
+### 8.4 主题 / CSS 变量核对（真浏览器，`vite preview` + Chromium）
+
+`npx vite preview --port 4173` 后用浏览器逐页看（截图留档在本次会话）：
+
+- 首页：净资产深色卡片、收入/支出配色、红/青圆钮全部正常；
+- 支出记账页：`el-form` / `el-input` / `el-switch` 渲染为真组件（a11y 角色为 `textbox` / `switch` / `spinbutton`）；**「保存」按钮呈深色 `#1C1915`** —— 证明 `--el-color-primary` 覆盖生效，主题没丢；
+- 设置页、指标管理页正常；打开「添加自定义指标」`el-dialog`：`el-radio-group`、`el-input-number`（− 2 +）、遮罩、页脚按钮布局全部正确；
+- 控制台**零** `Failed to resolve component` 警告（只有既有的 `favicon.ico 404`）。
+
+产物 CSS 里同时查到 `--el-border-radius-base` / `--el-font-size-base`（base.css 默认值）与项目覆盖的 `--el-color-primary: #1C1915`。
+
+### 8.5 验证输出
+
+```text
+$ npx vite build     → exit 0（✓ built in 5.69s）
+$ npx tsc --noEmit   → exit 0（0 error）
+$ npx vitest run     → Test Files 52 passed (52) / Tests 786 passed (786)
+$ npx vitest run src/__tests__/WG-elementplus-ondemand.test.ts → 13 passed
+```

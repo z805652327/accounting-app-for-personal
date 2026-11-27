@@ -18,6 +18,46 @@ export interface ExportOptions {
   txType?: string
 }
 
+// ---------------------------------------------------------------------------
+// 控制字符清理（REVIEW-E P2 / task-16）
+// ---------------------------------------------------------------------------
+
+/**
+ * 剔除 **XML 1.0 不允许**的码点，产出 guaranteed well-formed 的文本。
+ *
+ * XML 1.0 的 Char 产生式只允许：
+ *   `#x9 | #xA | #xD | [#x20-#xD7FF] | [#xE000-#xFFFD] | [#x10000-#x10FFFF]`
+ * 其余（`0x00-0x08`、`0x0B`、`0x0C`、`0x0E-0x1F`、`0x7F`、`0xFFFE/0xFFFF`、孤立代理项）
+ * 一律非法 —— 一条备注里混进 `\x01` 就足以让整份 XLSX 变成 "文件已损坏"。
+ *
+ * 用 `for...of` 按**码点**遍历：代理对（emoji 等）原样保留，孤立代理项被丢掉。
+ */
+export function stripInvalidXmlChars(input: unknown): string {
+  const s = input === null || input === undefined ? '' : String(input)
+  let out = ''
+  for (const ch of s) {
+    const cp = ch.codePointAt(0)!
+    if (cp === 0x09 || cp === 0x0a || cp === 0x0d) { out += ch; continue } // \t \n \r 保留
+    if (cp < 0x20) continue                    // 其余 C0 控制字符
+    if (cp === 0x7f) continue                  // DEL
+    if (cp <= 0xd7ff) { out += ch; continue }
+    if (cp < 0xe000) continue                  // 孤立代理项（D800-DFFF）
+    if (cp <= 0xfffd) { out += ch; continue }
+    if (cp <= 0xffff) continue                 // FFFE / FFFF
+    if (cp <= 0x10ffff) { out += ch; continue } // 合法补充平面（含 emoji）
+  }
+  return out
+}
+
+/**
+ * 剔除会破坏 CSV 结构 / 渲染的控制字符；**保留 `\t \n \r`**（它们由加引号逻辑保护）。
+ * 定点：`0x00-0x08`、`0x0B`、`0x0C`、`0x0E-0x1F`、`0x7F`。
+ */
+export function stripInvalidCsvChars(input: unknown): string {
+  const s = input === null || input === undefined ? '' : String(input)
+  return s.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '')
+}
+
 /**
  * 导出行结构（P2-2）：金额列只放**计入合计**的行，明细行/表头行把金额挪到第三列。
  * 这样 Excel 里对金额列求和 === 合计行，不会重复计一次。
@@ -201,8 +241,13 @@ ${tableRows}
     return new TextEncoder().encode(fullXml)
   }
 
+  /**
+   * XML 转义。**先清控制字符再转义**：XML 1.0 不允许 `0x00-0x08/0x0B/0x0C/0x0E-0x1F`
+   * 等码点，原样写进去会让整份 XLSX 不是 well-formed（Excel 打开即报"文件已损坏"）。
+   * `\t \n \r` 保留，`& < > "` 仍然转义。
+   */
   private xmlEscape(s: string): string {
-    return s
+    return stripInvalidXmlChars(s)
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
@@ -219,7 +264,8 @@ ${tableRows}
    * 注意：纯数值列（金额）由调用方直接写入，不走这里——负号是数值符号，不是公式前缀。
    */
   private escapeCsv(s: string): string {
-    let value = s === null || s === undefined ? '' : String(s)
+    // 先剔破坏结构的控制字符（\t \n \r 保留，由下面的加引号逻辑保护）
+    let value = stripInvalidCsvChars(s)
     if (/^[=+\-@\t\r]/.test(value)) {
       value = "'" + value
     }

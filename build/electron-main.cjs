@@ -41,6 +41,25 @@ function applyPragmas(target) {
   for (const pragma of REQUIRED_PRAGMAS) target.run(pragma)
 }
 
+/**
+ * 数据库串行化（本次收窄时发现的真实并发隐患）：
+ * `app.on('activate')` 会再调一次 `createWindow()` → `initDatabase()`，而 `saveDatabase()`
+ * 是「export → 写文件」。两者交错时，init 可能读到正在被写的半截文件（SQLite 对零长度/
+ * 截断文件不报错，直接当空库打开），随后这个空库被写回 → 账本被清空。
+ * 所以：所有 db 操作走同一条 promise 队列，落盘改成「写 .tmp → rename」的原子替换。
+ */
+let dbQueue = Promise.resolve()
+
+function withDbLock(fn) {
+  const run = dbQueue.then(fn, fn)
+  // 队列本身不能因为某次失败而中断
+  dbQueue = run.then(
+    () => undefined,
+    () => undefined,
+  )
+  return run
+}
+
 async function initDatabase() {
   const initSqlJs = require('sql.js')
   const SQL = await initSqlJs({
@@ -50,6 +69,8 @@ async function initDatabase() {
   if (fs.existsSync(dbPath)) {
     saved = fs.readFileSync(dbPath)
   }
+  // 空文件（0 字节）当空库处理，但老库存在时绝不能用空库覆盖它（见 saveDatabase 的守卫）
+  if (saved && saved.length === 0) saved = null
   db = saved ? new SQL.Database(new Uint8Array(saved)) : new SQL.Database()
   db.run('PRAGMA journal_mode=WAL')
   applyPragmas(db)
@@ -62,59 +83,68 @@ function saveDatabase() {
   applyPragmas(db)
   const dir = path.dirname(dbPath)
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true })
-  fs.writeFileSync(dbPath, Buffer.from(data))
+  // 原子落盘：先写 .tmp 再 rename，避免任何读者（含下一次 initDatabase）看到半截文件
+  const tmpPath = `${dbPath}.tmp`
+  fs.writeFileSync(tmpPath, Buffer.from(data))
+  fs.renameSync(tmpPath, dbPath)
 }
 
 // ---- IPC handlers ----
 
-ipcMain.handle('db-execute', (_, sql, params) => {
-  guardedCheck(sql, params, 'execute')
-  const s = String(sql).trim().toUpperCase()
-  if (s === 'BEGIN') inTransaction = true
-  else if (s === 'COMMIT' || s === 'ROLLBACK') inTransaction = false
-  db.run(sql, params)
-  if (!inTransaction) saveDatabase()
-})
-
-ipcMain.handle('db-query', (_, sql, params) => {
-  guardedCheck(sql, params, 'query')
-  const stmt = db.prepare(sql)
-  if (params) stmt.bind(params)
-  const results = []
-  while (stmt.step()) {
-    const row = stmt.getAsObject()
-    // Convert snake_case keys to camelCase to match front-end TypeScript interfaces
-    const mapped = {}
-    for (const key of Object.keys(row)) {
-      const camelKey = key.replace(/_([a-z])/g, (_, c) => c.toUpperCase())
-      mapped[camelKey] = row[key]
-    }
-    results.push(mapped)
-  }
-  stmt.free()
-  return results
-})
-
-ipcMain.handle('db-insert', (_, sql, params) => {
-  guardedCheck(sql, params, 'insert')
-  let stmt
-  try {
-    stmt = db.prepare(sql)
-    if (params) stmt.bind(params)
-    stmt.step()
-    const result = db.exec("SELECT last_insert_rowid() as id")
-    const id = result[0]?.values[0]?.[0]
-    if (typeof id !== 'number' || id <= 0) {
-      throw new Error('数据库插入后无法获取有效ID')
-    }
+ipcMain.handle('db-execute', (_, sql, params) =>
+  withDbLock(() => {
+    guardedCheck(sql, params, 'execute')
+    const s = String(sql).trim().toUpperCase()
+    if (s === 'BEGIN') inTransaction = true
+    else if (s === 'COMMIT' || s === 'ROLLBACK') inTransaction = false
+    db.run(sql, params)
     if (!inTransaction) saveDatabase()
-    return id
-  } catch (err) {
-    throw new Error(`数据库插入失败: ${err.message}`)
-  } finally {
-    if (stmt) stmt.free()
-  }
-})
+  }),
+)
+
+ipcMain.handle('db-query', (_, sql, params) =>
+  withDbLock(() => {
+    guardedCheck(sql, params, 'query')
+    const stmt = db.prepare(sql)
+    if (params) stmt.bind(params)
+    const results = []
+    while (stmt.step()) {
+      const row = stmt.getAsObject()
+      // Convert snake_case keys to camelCase to match front-end TypeScript interfaces
+      const mapped = {}
+      for (const key of Object.keys(row)) {
+        const camelKey = key.replace(/_([a-z])/g, (_, c) => c.toUpperCase())
+        mapped[camelKey] = row[key]
+      }
+      results.push(mapped)
+    }
+    stmt.free()
+    return results
+  }),
+)
+
+ipcMain.handle('db-insert', (_, sql, params) =>
+  withDbLock(() => {
+    guardedCheck(sql, params, 'insert')
+    let stmt
+    try {
+      stmt = db.prepare(sql)
+      if (params) stmt.bind(params)
+      stmt.step()
+      const result = db.exec("SELECT last_insert_rowid() as id")
+      const id = result[0]?.values[0]?.[0]
+      if (typeof id !== 'number' || id <= 0) {
+        throw new Error('数据库插入后无法获取有效ID')
+      }
+      if (!inTransaction) saveDatabase()
+      return id
+    } catch (err) {
+      throw new Error(`数据库插入失败: ${err.message}`)
+    } finally {
+      if (stmt) stmt.free()
+    }
+  }),
+)
 
 /**
  * 应用锁状态（REVIEW-E P1 的只读模式）。锁定期间：
@@ -146,7 +176,7 @@ ipcMain.handle('select-db-path', async () => {
   dbPath = result.filePath
   const cfgPath = path.join(app.getPath('userData'), 'electron-config.json')
   fs.writeFileSync(cfgPath, JSON.stringify({ dbPath }))
-  await initDatabase()
+  await withDbLock(() => initDatabase())
   return dbPath
 })
 
@@ -330,7 +360,7 @@ async function createWindow() {
     dbPath = path.join(app.getPath('documents'), '个人账本', 'accounting.db')
   }
 
-  await initDatabase()
+  await withDbLock(() => initDatabase())
 
   const win = new BrowserWindow({
     width: 420,
@@ -383,3 +413,4 @@ app.whenReady().then(() => {
 app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow() })
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit() })
 app.on('will-quit', () => { if (db) { saveDatabase(); db.close() } })
+

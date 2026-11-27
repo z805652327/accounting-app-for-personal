@@ -40,19 +40,40 @@
 
     <div class="cf-summary">
       <div class="cf-row"><span>现金净增加额</span><span>{{ formatAmount(data?.netIncrease || 0) }}</span></div>
+      <!--
+        未分类现金变动：closingCash − openingCash − netIncrease。
+        正常为 0；非 0 说明有现金流动没进任何一类（例如期初建账、转账到负债账户），
+        必须单独列出，否则「净增加额 0 但期末余额变了」会自相矛盾。
+      -->
+      <div v-if="unclassifiedNet !== 0" class="cf-row cf-unclassified">
+        <span>未分类现金变动</span>
+        <span :class="unclassifiedNet > 0 ? 'green' : 'red'">
+          {{ unclassifiedNet > 0 ? '+' : '-' }}{{ formatAmount(Math.abs(unclassifiedNet)) }}
+        </span>
+      </div>
+      <div v-if="unclassifiedNet !== 0" class="cf-hint">
+        （未归入经营/投资/筹资的现金变动，通常是期初建账、转账到负债账户等）
+      </div>
       <div class="cf-row"><span>期初现金余额</span><span>{{ formatAmount(data?.openingCash || 0) }}</span></div>
+      <!-- 期末余额直接用后端返回的真实余额，不再自己算 期初 + 净增加额（否则会与净增加额矛盾） -->
       <div class="cf-row total"><span>期末现金余额</span><span>{{ formatAmount(data?.closingCash || 0) }}</span></div>
     </div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref } from 'vue'
+import { ref, computed } from 'vue'
 import {  onLoad  } from '@/uni-shim'
 import { getDatabase } from '@/database/factory'
 import { ReportGenerator } from '@/services/report-generator'
 
 const data = ref<any>(null)
+
+/** 未进入经营/投资/筹资的现金净变动（后端已保证 = 期末 − 期初 − 净增加额） */
+const unclassifiedNet = computed(() => {
+  const v = Number(data.value?.unclassifiedNet ?? 0)
+  return Number.isFinite(v) ? Math.round(v * 100) / 100 : 0
+})
 
 onLoad(async (opt) => {
   const period = opt?.period || ''
@@ -81,6 +102,8 @@ function formatAmount(n: number): string { return '¥' + (n || 0).toFixed(2) }
 .cf-row { display: flex; justify-content: space-between; padding: 4px 0; font-size: 13px; }
 .cf-total { display: flex; justify-content: space-between; padding: 6px 0; font-size: 14px; font-weight: bold; border-top: 1px solid #ddd; margin-top: 4px; }
 .cf-summary { background: #FDFCF9; border-radius: 6px; padding: 10px; }
+.cf-unclassified { color: #E08900; }
+.cf-hint { font-size: 11px; color: #9E9790; line-height: 1.6; padding: 0 0 6px; }
 .total { font-size: 15px; font-weight: bold; color: #C44536; border-top: 1px solid #007AFF; margin-top: 4px; padding-top: 8px; }
 .green { color: #2D7D7A; }
 .red { color: #C44536; }
