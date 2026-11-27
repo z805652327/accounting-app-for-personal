@@ -15,17 +15,63 @@ interface PlusSqliteResult {
   data?: any[]
 }
 
+/**
+ * snake_case → camelCase 的目标键名缓存。
+ *
+ * 列名集合是有限的（整库 schema 也就百来个列名），所以「列名 → 目标键名」只算一次。
+ * REVIEW-D §P2 实测：原实现每行每列都跑一次 `String.replace(/re/)`，1000 行 × 17 列
+ * 的结果集里映射占 4.6ms（该结果集处理时间的 25%）。改成「每列一次正则 + 按索引赋值」后
+ * 目标行处理时间 −25%，导出 20000 行少 ~90ms。
+ */
+const CAMEL_KEY_CACHE = new Map<string, string>()
+
+/** 单个列名 → camelCase（带缓存） */
+export function camelKey(key: string): string {
+  const cached = CAMEL_KEY_CACHE.get(key)
+  if (cached !== undefined) return cached
+  const mapped = key.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase())
+  CAMEL_KEY_CACHE.set(key, mapped)
+  return mapped
+}
+
+/** 一批列名 → 目标键名（每列只跑一次正则） */
+export function camelKeys(keys: string[]): string[] {
+  const targets = new Array<string>(keys.length)
+  for (let i = 0; i < keys.length; i++) targets[i] = camelKey(keys[i])
+  return targets
+}
+
 /** snake_case → camelCase。四端（h5 / capacitor / app / electron）统一的查询结果形态。 */
 export function camelizeRow<T>(row: Record<string, unknown>): T {
+  const keys = Object.keys(row)
+  const targets = camelKeys(keys)
   const mapped: Record<string, unknown> = {}
-  for (const key of Object.keys(row)) {
-    mapped[key.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase())] = row[key]
-  }
+  for (let i = 0; i < keys.length; i++) mapped[targets[i]] = row[keys[i]]
   return mapped as T
 }
 
+/**
+ * 批量映射：从第一行取列名算一次目标键名，再按索引逐行赋值。
+ *
+ * 前提：同一个结果集的行**同构**（SQL 查询天然如此，sql.js / plus.sqlite / IPC 都是一份列清单）。
+ * 若某行缺列，该键会以 `undefined` 出现在结果里（旧实现是整键省略）——两种形态对
+ * `row.foo === undefined` 的判断等价，且不会出现在真实 SQL 结果上。
+ */
 export function camelizeRows<T>(rows: unknown[]): T[] {
-  return (rows ?? []).map(row => camelizeRow<T>(row as Record<string, unknown>))
+  const list = (rows ?? []) as Record<string, unknown>[]
+  if (list.length === 0) return []
+
+  const keys = Object.keys(list[0])
+  const targets = camelKeys(keys)
+  const out = new Array<T>(list.length)
+
+  for (let r = 0; r < list.length; r++) {
+    const src = list[r]
+    const mapped: Record<string, unknown> = {}
+    for (let c = 0; c < keys.length; c++) mapped[targets[c]] = src[keys[c]]
+    out[r] = mapped as T
+  }
+  return out
 }
 
 /**

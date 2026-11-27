@@ -65,7 +65,7 @@ import { ExcelExportService } from '@/services/excel-export.service'
 import { isPinEnabled, verifyPinFromDb, PIN_LENGTH } from '@/stores/security'
 import {
   transactionExportName, reportExportName, saveExport,
-  androidStoragePlan, shareResultToast,
+  androidStoragePlan, shareResultToast, buildBackupSnapshot,
 } from './export-utils'
 
 const isCapacitor = ref(false)
@@ -205,30 +205,8 @@ async function doExportTx() {
     }
 
     if (fmt.value === 'json') {
-      // Full JSON backup
-      const subjects = await db.query('SELECT * FROM accounting_subjects')
-      const accounts = await db.query('SELECT * FROM accounts')
-      const transactions = await db.query(
-        "SELECT * FROM transactions WHERE is_deleted = 0 ORDER BY tx_date"
-      )
-      const entries = await db.query('SELECT * FROM journal_entries ORDER BY entry_date')
-      const amortization = await db.query('SELECT * FROM amortization_schedules')
-      const depreciation = await db.query('SELECT * FROM depreciation_configs')
-      const budgets = await db.query('SELECT * FROM budget_overall')
-      const thresholds = await db.query('SELECT * FROM budget_thresholds')
-      const indicators = await db.query('SELECT * FROM user_indicators')
-      const savedReports = await db.query('SELECT * FROM saved_reports')
-
-      // format/version 供导入端做版本校验（UI-07）
-      const data = {
-        format: 'finbook-backup',
-        version: 2,
-        exportedAt: new Date().toISOString(),
-        subjects, accounts, transactions, journalEntries: entries,
-        amortizationSchedules: amortization, depreciationConfigs: depreciation,
-        budgets, budgetThresholds: thresholds,
-        userIndicators: indicators, savedReports,
-      }
+      // Full JSON backup —— 快照构造器与导入端共用 (export-utils.buildBackupSnapshot)
+      const data = await buildBackupSnapshot(db)
       const filename = transactionExportName('json')
       // await：写盘完成前不宣布成功（UI-09）
       await saveExport({

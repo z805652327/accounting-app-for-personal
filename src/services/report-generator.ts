@@ -303,10 +303,10 @@ export class ReportGenerator {
     }
 
     // Equity
-    const equity: BalanceSheetItem[] = allSubjects
+    const equityL1s = allSubjects
       .filter(s => s.subjectType === 'equity' && s.level === 1)
       .sort(byCode)
-      .map(s => mapSubject(s))
+    const equity: BalanceSheetItem[] = equityL1s.map(s => mapSubject(s))
 
     const incomeTotal = round2(allSubjects
       .filter(s => s.subjectType === 'income' && s.level === 1)
@@ -314,11 +314,31 @@ export class ReportGenerator {
     const expenseTotal = round2(allSubjects
       .filter(s => s.subjectType === 'expense' && s.level === 1)
       .reduce((sum, s) => sum + getRolledUpBalance(s.id), 0))
-    const currentSurplus = round2(incomeTotal - expenseTotal)
+    /** 累计损益（收入 − 支出，期末余额口径）。年末结账不会清零损益科目，所以这里是累计值 */
+    const cumulativePnl = round2(incomeTotal - expenseTotal)
 
-    const surplusIdx = equity.findIndex(e => e.name === '本期结余')
-    if (surplusIdx >= 0) {
-      equity[surplusIdx].amount = currentSurplus
+    /**
+     * 「本期结余」= 累计损益 + 302 账面余额（**派生值 + 账户余额**，P0 年末结账不平）。
+     *
+     * 302（本期结余）在这个 app 里承担"已结转损益"的对手方：
+     * - 结账前 302 = 0          → 本行 = 6800 + 0      = 6800（未结转损益全部计入净资产）
+     * - 结账后 302 = −6800      → 本行 = 6800 + (−6800) = 0（损益已被 301 吸收，不能重复计）
+     * - 手工在 302 上记过账时同样自洽。
+     *
+     * 旧写法无条件把本行覆盖成 `累计损益`：结账后 302 的 −6800 被丢掉 →
+     * 净资产 = 11800 + 6800 = 18600，资产负债表立刻不平（桌面端实测）。
+     *
+     * 因此这里**只覆盖这一个派生行**，301 / 303 等其它权益行保持真实余额；
+     * 恒等式：净资产合计 === 301余额 + 302余额 + 累计损益（其余权益行按账面值相加）。
+     */
+    const surplus302 = equityL1s.find(s => s.code === '30200')
+      ?? equityL1s.find(s => s.name === '本期结余')
+    const balance302 = surplus302 ? getRolledUpBalance(surplus302.id) : 0
+    const currentSurplus = round2(cumulativePnl + balance302)
+
+    if (surplus302) {
+      const row = equity[equityL1s.indexOf(surplus302)]
+      if (row) row.amount = currentSurplus
     } else {
       equity.push({ name: '本期结余', amount: currentSurplus, level: 1 })
     }

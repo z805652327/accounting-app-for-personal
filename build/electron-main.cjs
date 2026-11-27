@@ -2,6 +2,7 @@ const { app, BrowserWindow, ipcMain, dialog, Menu, protocol, session } = require
 const path = require('path')
 const fs = require('fs')
 const { createGuard } = require('./sql-guard.cjs')
+const { createLock, createDbIo } = require('./db-io.cjs')
 
 const isDev = !app.isPackaged
 let dbPath = ''
@@ -13,7 +14,22 @@ let inTransaction = false
 // 语句分类 / DDL-PRAGMA 白名单 / PIN 键保护 / 只读模式全部在 build/sql-guard.cjs，
 // 那边是纯函数，可以被单测直接打（src/__tests__/WG-electron-guard.test.ts）。
 // ---------------------------------------------------------------------------
-const guard = createGuard({ enforce: true })
+/**
+ * DDL 宽限窗（主进程常量，**没有 IPC 面**，渲染端无法调整或重新打开）。
+ *
+ * 为什么是 180s 而不是 60s —— 本机实测（真 sql.js + 真文件，见 docs/BUGS-REPORT-WP-G.md §9）：
+ *   · 20 万笔 / 13.5 MB 库：单次落盘 export 3.8ms + write 10.1ms ≈ 13.9ms；
+ *     bootstrap 期间约 250 次落盘 → ≈ 3.5s（重开库 10.4ms）；
+ *   · 50 万笔 / 34 MB 库：单次 ≈ 39.2ms → ≈ 9.8s。
+ * 也就是说正常首屏 1~4s 就会收到 `db-bootstrap-complete`，窗口立刻关闭（这条超时只是
+ * 「渲染端一直不发信号」时的兜底）。取 180s 是为了扛住 Windows 上的 10x 抖动：账本默认放在
+ * `Documents\个人账本\`，OneDrive 同步 + 杀软对每次 rename 扫描 + 冷盘，都可能把 3.5s 放大到
+ * 35s 量级；180s 在 500k + 最坏抖动下仍然有 ~2x 余量。
+ * 安全代价接近零：窗口内也只放行「形状 + 表名」白名单里的 DDL（DROP TABLE tags 之类依然被拒）。
+ */
+const DDL_WINDOW_MS = 180_000
+
+const guard = createGuard({ enforce: true, ddlWindowMs: DDL_WINDOW_MS })
 
 function guardedCheck(sql, params, channel) {
   try {
@@ -47,17 +63,16 @@ function applyPragmas(target) {
  * 是「export → 写文件」。两者交错时，init 可能读到正在被写的半截文件（SQLite 对零长度/
  * 截断文件不报错，直接当空库打开），随后这个空库被写回 → 账本被清空。
  * 所以：所有 db 操作走同一条 promise 队列，落盘改成「写 .tmp → rename」的原子替换。
+ * 队列与原子写都实现在 `build/db-io.cjs`（纯文件/纯函数，可被单测直接打，不需要 electron）。
  */
-let dbQueue = Promise.resolve()
+const withDbLock = createLock()
 
-function withDbLock(fn) {
-  const run = dbQueue.then(fn, fn)
-  // 队列本身不能因为某次失败而中断
-  dbQueue = run.then(
-    () => undefined,
-    () => undefined,
-  )
-  return run
+let ioCache = null
+
+/** 按当前 dbPath 取 IO 助手；dbPath 变了（select-db-path）就重建 */
+function dbIo() {
+  if (!ioCache || ioCache.dbPath !== dbPath) ioCache = createDbIo({ dbPath })
+  return ioCache
 }
 
 async function initDatabase() {
@@ -65,12 +80,8 @@ async function initDatabase() {
   const SQL = await initSqlJs({
     locateFile: file => path.join(__dirname, '../node_modules/sql.js/dist/', file)
   })
-  let saved = null
-  if (fs.existsSync(dbPath)) {
-    saved = fs.readFileSync(dbPath)
-  }
-  // 空文件（0 字节）当空库处理，但老库存在时绝不能用空库覆盖它（见 saveDatabase 的守卫）
-  if (saved && saved.length === 0) saved = null
+  // loadBytes：文件不存在或 0 字节都返回 null（当全新库），绝不用空库覆盖老库
+  const saved = dbIo().loadBytes()
   db = saved ? new SQL.Database(new Uint8Array(saved)) : new SQL.Database()
   db.run('PRAGMA journal_mode=WAL')
   applyPragmas(db)
@@ -81,12 +92,8 @@ function saveDatabase() {
   const data = db.export()
   // export() 换连接 → PRAGMA 已归零，必须紧跟重设（顺序不能挪到写文件之后以外的地方）
   applyPragmas(db)
-  const dir = path.dirname(dbPath)
-  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true })
   // 原子落盘：先写 .tmp 再 rename，避免任何读者（含下一次 initDatabase）看到半截文件
-  const tmpPath = `${dbPath}.tmp`
-  fs.writeFileSync(tmpPath, Buffer.from(data))
-  fs.renameSync(tmpPath, dbPath)
+  dbIo().writeAtomic(data)
 }
 
 // ---- IPC handlers ----
@@ -265,9 +272,16 @@ const CSP = [
   // index.html 里有内联的 splash/字体兜底脚本，Element Plus 也往 <head> 注样式
   "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'", // sql.js 需要 wasm-unsafe-eval
   "style-src 'self' 'unsafe-inline'",
-  "img-src 'self' data:",
-  "font-src 'self' data: https://fonts.gstatic.com",
-  "connect-src 'self' https://fonts.googleapis.com https://fonts.gstatic.com",
+  "img-src 'self' data: blob:",
+  // 字体已经本地化（index.html 不再引 Google Fonts），font-src 只留自身与 data:
+  "font-src 'self' data:",
+  // blob: 是必须的：导入备份时 uni.chooseFile 交回的是 blob: URL，页面用 fetch 读它。
+  // 少写这一项，桌面端「导入数据」会直接被 CSP 拦成 Failed to fetch（BF-12）。
+  "connect-src 'self' blob:",
+  // 显式钉死「worker / frame 只能同源」：这两条以前是靠 child-src → script-src 的
+  // 回退链条隐式生效的。写死之后，将来谁给 script-src 加 blob: 也不会顺手把 blob worker 放进来。
+  "worker-src 'self'",
+  "frame-src 'none'",
   "object-src 'none'",
   "base-uri 'self'",
   "form-action 'none'",
@@ -413,4 +427,5 @@ app.whenReady().then(() => {
 app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow() })
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit() })
 app.on('will-quit', () => { if (db) { saveDatabase(); db.close() } })
+
 

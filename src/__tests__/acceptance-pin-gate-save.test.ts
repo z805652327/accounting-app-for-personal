@@ -9,21 +9,32 @@ const ROOT = path.resolve(__dirname, '../..')
 const read = (p: string) => fs.readFileSync(path.join(ROOT, p), 'utf8')
 
 describe('审查 E：应用锁与落盘可见性', () => {
-  it('E-P0-1 router-view 只在 ready 状态挂载（locked 不能落进 v-else）', () => {
+  it('E-P0-1 router-view 只在 ready 状态挂载（locked 不能落进兜底分支）', () => {
     const src = read('src/App.vue')
-    const tpl = src.slice(0, src.indexOf('</template>'))
+    // 注意：模板里有嵌套 <template v-else-if>，不能用 indexOf('</template>') 截断
+    const tpl = src.slice(0, src.indexOf('<script setup'))
 
-    // 每个非 ready 状态都必须有显式分支，否则就会落进 v-else 把路由挂起来
+    // 每个非 ready 状态都必须有显式分支，否则就会落进兜底把路由挂起来
     for (const s of ['booting', 'locked', 'locked-out', 'error']) {
       expect(tpl).toContain(`status === '${s}'`)
     }
 
-    // router-view 必须位于最后一个 v-else 之后（此时只剩 ready）
+    // WI2：账本分支改成显式判据 shouldRenderLedger(status)，而不是裸 v-else。
+    // （以后新增状态忘了登记 → 落到空兜底，不会静默渲染账本）
+    expect(tpl).toContain('shouldRenderLedger(status)')
+    expect(tpl).not.toMatch(/<template\s+v-else\s*>/)
+
     const routerViewIdx = tpl.indexOf('<router-view />')
-    const lastElseIdx = tpl.lastIndexOf('<template v-else>')
+    const gateIdx = tpl.indexOf('shouldRenderLedger(status)')
     expect(routerViewIdx).toBeGreaterThan(-1)
-    expect(lastElseIdx).toBeGreaterThan(-1)
-    expect(routerViewIdx).toBeGreaterThan(lastElseIdx)
+    expect(gateIdx).toBeGreaterThan(-1)
+    expect(routerViewIdx).toBeGreaterThan(gateIdx)
+
+    // 未知状态的兜底分支里绝不能出现 router-view
+    const fallbackStart = tpl.indexOf('data-gate="unknown"')
+    expect(fallbackStart).toBeGreaterThan(-1)
+    const fallback = tpl.slice(fallbackStart, tpl.indexOf('<PinDialog'))
+    expect(fallback).not.toContain('router-view')
 
     // locked 分支里绝不能出现 router-view，也不含任何账目容器
     const lockedStart = tpl.indexOf(`status === 'locked'`)

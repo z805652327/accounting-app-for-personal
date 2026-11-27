@@ -47,21 +47,78 @@ export class AmortizationService {
     )
   }
 
+  /**
+   * 新建摊销计划。
+   *
+   * 第四轮 P2（设置页永远建不出来）的三个叠加原因，这里一并收口：
+   *  a) 页面这条路径没有来源交易：而 `amortization_schedules.transaction_id` 是
+   *     NOT NULL + FK(transactions.id)，写 0/NULL 必然失败 → 必须显式选一笔来源交易，
+   *     这里做存在性校验并给出可读错误；
+   *  b) 页面把 `accounting_subjects.id` 当 `accounts.id` 用（v2 起 `l3_subject_id` 指向
+   *     `accounts(id)`）→ 这里按 `accounts` 校验，误传科目 id 会被拦下；
+   *  c) 0 期 / 负数 / 期数×每期 ≠ 总额 一律拒绝（以前能静默建出摊不完或摊成负数的计划）。
+   */
   async create(data: {
-    transactionId: number
-    l3SubjectId: number
+    transactionId?: number | null
+    l3SubjectId?: number | null
     totalAmount: number
     periods: number
-    amountPerPeriod: number
+    amountPerPeriod?: number | null
     startDate: string
   }): Promise<number> {
+    const totalAmount = round2(data.totalAmount)
+    const periods = Number(data.periods)
+
+    if (!Number.isFinite(totalAmount) || totalAmount <= 0) {
+      throw new Error('摊销总额必须大于 0')
+    }
+    if (!Number.isInteger(periods) || periods <= 0) {
+      throw new Error('摊销期数必须是大于 0 的整数')
+    }
+
+    const perPeriod = data.amountPerPeriod === undefined || data.amountPerPeriod === null
+      || (data.amountPerPeriod as unknown as string) === ''
+      ? round2(totalAmount / periods)
+      : round2(Number(data.amountPerPeriod))
+    if (!Number.isFinite(perPeriod) || perPeriod <= 0) {
+      throw new Error('每期摊销额必须大于 0')
+    }
+    // 允许除不尽的舍入误差（每期最多 1 分），但不允许"期数×每期"和总额明显对不上
+    const drift = Math.abs(round2(perPeriod * periods) - totalAmount)
+    if (drift > round2(0.01 * periods) + 0.005) {
+      throw new Error(
+        `每期 ${perPeriod} × ${periods} 期 = ${round2(perPeriod * periods)}，与摊销总额 ${totalAmount} 不一致`
+      )
+    }
+
+    const txId = Number(data.transactionId ?? 0)
+    if (!Number.isInteger(txId) || txId <= 0) {
+      throw new Error('摊销计划必须关联一笔来源交易（例如那笔预付/待摊支出），请先选择交易')
+    }
+    const tx = await this.db.queryOne<{ id: number; isDeleted: number }>(
+      'SELECT id, is_deleted as isDeleted FROM transactions WHERE id = ?', [txId]
+    )
+    if (!tx) throw new Error(`来源交易 #${txId} 不存在`)
+    if (Number(tx.isDeleted) !== 0) throw new Error(`来源交易 #${txId} 已删除，无法挂摊销计划`)
+
+    let l3SubjectId: number | null = null
+    if (data.l3SubjectId !== undefined && data.l3SubjectId !== null
+      && Number(data.l3SubjectId) !== 0) {
+      l3SubjectId = Number(data.l3SubjectId)
+      const account = await this.db.queryOne<{ id: number }>(
+        'SELECT id FROM accounts WHERE id = ?', [l3SubjectId]
+      )
+      if (!account) {
+        throw new Error(`归集账户 #${l3SubjectId} 不存在：这里要选「账户」，不是「科目」`)
+      }
+    }
+
     const startDate = localDateString(data.startDate) || todayStr()
     return this.db.insert(
       `INSERT INTO amortization_schedules
        (transaction_id, l3_subject_id, total_amount, periods, amount_per_period, remaining_periods, start_date)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      [data.transactionId, data.l3SubjectId, round2(data.totalAmount),
-       data.periods, round2(data.amountPerPeriod), data.periods, startDate]
+      [txId, l3SubjectId, totalAmount, periods, perPeriod, periods, startDate]
     )
   }
 

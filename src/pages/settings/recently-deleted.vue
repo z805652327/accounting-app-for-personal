@@ -1,7 +1,7 @@
 <template>
   <div class="page-deleted">
     <div class="header">
-      <span class="header-desc">最近 30 天内删除的交易，可恢复或彻底删除</span>
+      <span class="header-desc">最近 30 天内删除的交易，可恢复或彻底删除<span v-if="total > 0">（共 {{ total }} 条<template v-if="deletedList.length < total">，已显示 {{ deletedList.length }} 条</template>）</span></span>
     </div>
 
     <div v-if="loading" class="loading">加载中...</div>
@@ -24,6 +24,11 @@
           </div>
         </div>
       </div>
+      <div v-if="hasMore" class="load-more">
+        <el-button size="small" :loading="loadingMore" @click="loadMore">
+          加载更多（还有 {{ total - deletedList.length }} 条）
+        </el-button>
+      </div>
     </div>
 
     <div v-if="deletedList.length > 0" class="batch-bar">
@@ -38,10 +43,20 @@
 import { ref } from 'vue'
 import {  onShow  } from '@/uni-shim'
 import { getDatabase } from '@/database/factory'
-import { TransactionRepository, type TransactionDetail } from '@/repositories/transaction-repo'
+import {
+  TransactionRepository,
+  DEFAULT_PAGE_SIZE,
+  type TransactionDetail,
+} from '@/repositories/transaction-repo'
+
+/** 每页条数：30 天内删得多时，原来会把上千行（每行 3 个 LEFT JOIN 名称）一次铺开 */
+const PAGE_SIZE = DEFAULT_PAGE_SIZE
 
 const deletedList = ref<TransactionDetail[]>([])
+const total = ref(0)
+const hasMore = ref(false)
 const loading = ref(false)
+const loadingMore = ref(false)
 const clearing = ref(false)
 
 async function load() {
@@ -49,9 +64,27 @@ async function load() {
   try {
     const db = await getDatabase()
     const repo = new TransactionRepository(db)
-    deletedList.value = await repo.findDeleted()
+    total.value = await repo.countDeleted()
+    deletedList.value = await repo.findDeleted({ limit: PAGE_SIZE, offset: 0 })
+    hasMore.value = deletedList.value.length < total.value
   } finally {
     loading.value = false
+  }
+}
+
+/** 追加下一页（offset 翻页） */
+async function loadMore() {
+  if (loadingMore.value || !hasMore.value) return
+  loadingMore.value = true
+  try {
+    const db = await getDatabase()
+    const repo = new TransactionRepository(db)
+    const offset = deletedList.value.length
+    const next = await repo.findDeleted({ limit: PAGE_SIZE, offset })
+    if (next.length > 0) deletedList.value = [...deletedList.value, ...next]
+    hasMore.value = deletedList.value.length < total.value && next.length > 0
+  } finally {
+    loadingMore.value = false
   }
 }
 
@@ -92,7 +125,9 @@ async function doClearAll() {
   try {
     const db = await getDatabase()
     const repo = new TransactionRepository(db)
-    for (const tx of deletedList.value) {
+    // 「清空所有」要清的是回收站里的全部，不是当前已加载的一页 → 这里显式不限条数
+    const all = await repo.findDeleted({ limit: -1 })
+    for (const tx of all) {
       await repo.permanentDelete(tx.id)
     }
     uni.showToast({ title: '已清空', icon: 'success' })
@@ -124,4 +159,5 @@ onShow(() => load())
 .action-restore { font-size: 12px; color: #C44536; }
 .action-delete { font-size: 12px; color: #C44536; }
 .batch-bar { margin-top: 15px; text-align: center; }
+.load-more { text-align: center; padding: 10px 0 4px; }
 </style>

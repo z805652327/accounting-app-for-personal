@@ -26,10 +26,20 @@ export default defineConfig({
     }),
   ],
   resolve: {
-    alias: {
-      '@': resolve(__dirname, 'src'),
-      '@dcloudio/uni-app': resolve(__dirname, 'src/uni-shim.ts'),
-    },
+    // 数组形式（对象形式不支持正则）。匹配顺序即优先级：先 sql.js，再具体包名，最后通配 '@'。
+    // 注意 rollup alias 的字符串语义是「全等，或以 `find + '/'` 开头」，
+    // 所以 '@' 不会吃掉 '@vue/*'、'@capacitor/*' 这些作用域包。
+    alias: [
+      // sql.js 的 exports 里有 "browser": "./dist/sql-wasm-browser.js" 条件。
+      // 不钉死的话：① 两份 sql.js 运行时都会被打进包（实测 sqlite3_open ×2，约 45 KB 重复）；
+      // ② 被 browser 条件选中的那份会 locateFile('sql-wasm-browser.wasm')，
+      //    而 dist 里只有 sql-wasm.wasm → 静态服务器回落 index.html → 「假 200 + text/html」→
+      //    WebAssembly.instantiateStreaming 报 MIME 错误。
+      // 钉到默认构建（它请求的是 sql-wasm.wasm，文件就在 dist 根）即可同时消掉这两件事。
+      { find: /^sql\.js$/, replacement: resolve(__dirname, 'node_modules/sql.js/dist/sql-wasm.js') },
+      { find: '@dcloudio/uni-app', replacement: resolve(__dirname, 'src/uni-shim.ts') },
+      { find: '@', replacement: resolve(__dirname, 'src') },
+    ],
   },
   css: {
     preprocessorOptions: {

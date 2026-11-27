@@ -12,6 +12,34 @@ export interface TransactionDetail extends TransactionRow {
   toAccountName?: string
 }
 
+/** 分录 + 科目名（详情页一次查完，避免再拉整张 accounting_subjects） */
+export interface JournalEntryWithSubject extends JournalEntry {
+  subjectName?: string
+  subjectCode?: string
+}
+
+/** 列表查询的筛选条件 */
+export interface DetailFilters {
+  startDate?: string
+  endDate?: string
+  subjectId?: number
+  accountId?: number
+  txType?: string
+  /** 兼容旧调用方：等价于 page.limit（page 参数优先） */
+  limit?: number
+  /** 兼容旧调用方：等价于 page.offset（page 参数优先） */
+  offset?: number
+}
+
+/** 分页参数；`limit <= 0` 或 `-1` 表示不限条数（纯 offset 场景） */
+export interface PageOptions {
+  limit?: number
+  offset?: number
+}
+
+/** 列表默认页大小（审查 D：无上限的列表会随数据量无限增长） */
+export const DEFAULT_PAGE_SIZE = 50
+
 /** 软删除保留期（天）——超过该天数的软删除交易会被 purgeExpired 物理清掉 */
 export const SOFT_DELETE_RETENTION_DAYS = 30
 
@@ -30,6 +58,16 @@ export function daysAgoStr(days: number, from: Date = new Date()): string {
   return localDateStr(base)
 }
 
+/** 列表 / 详情共用的 SELECT（带科目名 + 双方账户名） */
+const DETAIL_SELECT = `
+  SELECT t.*, s.name as subjectName,
+    a1.name as accountName, a2.name as toAccountName
+  FROM transactions t
+  LEFT JOIN accounting_subjects s ON t.subject_id = s.id
+  LEFT JOIN accounts a1 ON t.account_id = a1.id
+  LEFT JOIN accounts a2 ON t.to_account_id = a2.id
+`
+
 export class TransactionRepository {
   constructor(private db: IDatabase) {}
 
@@ -46,59 +84,90 @@ export class TransactionRepository {
    */
   async findDetailById(id: number): Promise<TransactionDetail | null> {
     return this.db.queryOne<TransactionDetail>(
-      `SELECT t.*, s.name as subjectName,
-        a1.name as accountName, a2.name as toAccountName
-       FROM transactions t
-       LEFT JOIN accounting_subjects s ON t.subject_id = s.id
-       LEFT JOIN accounts a1 ON t.account_id = a1.id
-       LEFT JOIN accounts a2 ON t.to_account_id = a2.id
-       WHERE t.id = ?`,
+      `${DETAIL_SELECT} WHERE t.id = ?`,
       [id]
     )
   }
 
-  async findDetails(filters: {
-    startDate?: string
-    endDate?: string
-    subjectId?: number
-    accountId?: number
-    txType?: string
-    limit?: number
-    offset?: number
-  } = {}): Promise<TransactionDetail[]> {
-    let sql = `
-      SELECT t.*, s.name as subjectName,
-        a1.name as accountName, a2.name as toAccountName
-      FROM transactions t
-      LEFT JOIN accounting_subjects s ON t.subject_id = s.id
-      LEFT JOIN accounts a1 ON t.account_id = a1.id
-      LEFT JOIN accounts a2 ON t.to_account_id = a2.id
-      WHERE t.is_deleted = 0
-    `
+  /**
+   * 列表查询（带科目名 / 账户名）。
+   *
+   * **默认每页 50 条**（`DEFAULT_PAGE_SIZE`）：搜索页原先不传 limit 就把全部命中
+   * 一次性取回并铺成 DOM（1 万笔 = 5 万个节点，审查 D 的 P0）。
+   * 分页既接受 `page` 参数（新契约 `findDetails(filters, page?)`），也接受老调用方
+   * 把 `limit` / `offset` 放在 filters 里；`page` 优先。
+   *
+   * RP-03：SQLite 只允许在 LIMIT 之后出现 OFFSET，纯 offset 场景补 `LIMIT -1`（= 不限）。
+   *
+   * 注意：这里用**绑定实例的箭头字段**而不是原型方法 —— `stores/transactions.ts`
+   * 会把 `repo.findDetails` 取出来单独调用（`const findDetails = repo.findDetails; findDetails(...)`），
+   * 原型方法脱离实例时 `this` 为 undefined，会直接崩。
+   */
+  findDetails = async (filters: DetailFilters = {}, page: PageOptions = {}): Promise<TransactionDetail[]> => {
+    const { whereSql, params } = this.buildDetailWhere(filters)
+    const { sql, params: pagedParams } = this.applyPage(
+      `${DETAIL_SELECT} ${whereSql} ORDER BY t.tx_date DESC, t.id DESC`,
+      params,
+      page,
+      filters
+    )
+    return this.db.query<TransactionDetail>(sql, pagedParams)
+  }
+
+  /** 同一套筛选条件的总条数（搜索页显示「共 N 条」用，不取行） */
+  countDetails = async (filters: DetailFilters = {}): Promise<number> => {
+    const { whereSql, params } = this.buildDetailWhere(filters)
+    const row = await this.db.queryOne<{ cnt: number | null }>(
+      `SELECT COUNT(*) as cnt FROM transactions t ${whereSql}`,
+      params
+    )
+    return row?.cnt ?? 0
+  }
+
+  private buildDetailWhere(filters: DetailFilters): { whereSql: string; params: any[] } {
+    let whereSql = ' WHERE t.is_deleted = 0'
     const params: any[] = []
 
-    if (filters.startDate) { sql += ' AND t.tx_date >= ?'; params.push(filters.startDate) }
-    if (filters.endDate) { sql += ' AND t.tx_date <= ?'; params.push(filters.endDate) }
-    if (filters.subjectId) { sql += ' AND t.subject_id = ?'; params.push(filters.subjectId) }
-    if (filters.accountId) { sql += ' AND (t.account_id = ? OR t.to_account_id = ?)'; params.push(filters.accountId, filters.accountId) }
-    if (filters.txType) { sql += ' AND t.tx_type = ?'; params.push(filters.txType) }
+    if (filters.startDate) { whereSql += ' AND t.tx_date >= ?'; params.push(filters.startDate) }
+    if (filters.endDate) { whereSql += ' AND t.tx_date <= ?'; params.push(filters.endDate) }
+    if (filters.subjectId) { whereSql += ' AND t.subject_id = ?'; params.push(filters.subjectId) }
+    if (filters.accountId) { whereSql += ' AND (t.account_id = ? OR t.to_account_id = ?)'; params.push(filters.accountId, filters.accountId) }
+    if (filters.txType) { whereSql += ' AND t.tx_type = ?'; params.push(filters.txType) }
 
-    sql += ' ORDER BY t.tx_date DESC, t.id DESC'
+    return { whereSql, params }
+  }
 
-    // RP-03: SQLite 只允许在 LIMIT 之后出现 OFFSET。
-    // 只传 offset 时必须补 `LIMIT -1`（SQLite 语义 = 不限条数），否则语法错误。
-    if (filters.limit) {
-      sql += ' LIMIT ?'
-      params.push(filters.limit)
-    } else if (filters.offset) {
-      sql += ' LIMIT -1'
+  /**
+   * 追加 LIMIT / OFFSET。
+   * 生效顺序：`page.limit` → `filters.limit` → `DEFAULT_PAGE_SIZE`；
+   * 拿到 `-1` / `<= 0` 视为"不限条数"（纯 offset 场景沿用 `LIMIT -1`）。
+   */
+  private applyPage(
+    sql: string,
+    params: any[],
+    page: PageOptions,
+    fallback: PageOptions
+  ): { sql: string; params: any[] } {
+    const rawLimit = page.limit ?? fallback.limit
+    const offset = page.offset ?? fallback.offset ?? 0
+    const limit = rawLimit === undefined ? DEFAULT_PAGE_SIZE : rawLimit
+
+    let outSql = sql
+    const outParams = [...params]
+
+    if (limit > 0) {
+      outSql += ' LIMIT ?'
+      outParams.push(limit)
+    } else {
+      // limit === -1（或 <= 0）：不限条数；有 offset 时 SQLite 仍要求先有 LIMIT
+      outSql += ' LIMIT -1'
     }
-    if (filters.offset) {
-      sql += ' OFFSET ?'
-      params.push(filters.offset)
+    if (offset > 0) {
+      outSql += ' OFFSET ?'
+      outParams.push(offset)
     }
 
-    return this.db.query<TransactionDetail>(sql, params)
+    return { sql: outSql, params: outParams }
   }
 
   async create(tx: Partial<Transaction>): Promise<number> {
@@ -207,21 +276,32 @@ export class TransactionRepository {
    * RP-01: 回收站列表 —— 30 天窗口只看 deleted_at。
    * v1 历史软删除行由 WP-A 的迁移回填 `deleted_at = tx_date`，活跃行恒为 NULL，
    * 因此这里不再需要回落到 tx_date。
+   *
+   * 默认每页 `DEFAULT_PAGE_SIZE` 条（审查 D：30 天内删得多时会一次铺上千行，
+   * 每行还带 3 个 LEFT JOIN 的名称）。
    */
-  async findDeleted(): Promise<TransactionDetail[]> {
+  findDeleted = async (page: PageOptions = {}): Promise<TransactionDetail[]> => {
     const cutoff = daysAgoStr(SOFT_DELETE_RETENTION_DAYS)
-
-    return this.db.query<TransactionDetail>(
-      `SELECT t.*, s.name as subjectName,
-        a1.name as accountName, a2.name as toAccountName
-       FROM transactions t
-       LEFT JOIN accounting_subjects s ON t.subject_id = s.id
-       LEFT JOIN accounts a1 ON t.account_id = a1.id
-       LEFT JOIN accounts a2 ON t.to_account_id = a2.id
+    const { sql, params } = this.applyPage(
+      `${DETAIL_SELECT}
        WHERE t.is_deleted = 1 AND t.deleted_at IS NOT NULL AND t.deleted_at >= ?
        ORDER BY t.deleted_at DESC, t.id DESC`,
+      [cutoff],
+      page,
+      {}
+    )
+    return this.db.query<TransactionDetail>(sql, params)
+  }
+
+  /** 回收站总数（30 天窗口内），配合 findDeleted 分页显示「共 N 条」 */
+  countDeleted = async (): Promise<number> => {
+    const cutoff = daysAgoStr(SOFT_DELETE_RETENTION_DAYS)
+    const row = await this.db.queryOne<{ cnt: number | null }>(
+      `SELECT COUNT(*) as cnt FROM transactions
+       WHERE is_deleted = 1 AND deleted_at IS NOT NULL AND deleted_at >= ?`,
       [cutoff]
     )
+    return row?.cnt ?? 0
   }
 
   /** RP-01: 自动清理软删除超过 30 天的交易（只按 deleted_at 判定） */
@@ -272,6 +352,22 @@ export class TransactionRepository {
   async getJournalEntries(transactionId: number): Promise<JournalEntry[]> {
     return this.db.query<JournalEntry>(
       'SELECT * FROM journal_entries WHERE transaction_id = ? ORDER BY id', [transactionId]
+    )
+  }
+
+  /**
+   * 分录 + 科目名（一次 JOIN 查完）。
+   * 详情页原先为了分录的科目名把**整张** `accounting_subjects` 拉回来（120+ 行），
+   * 只为 1 笔交易；审查 D 要求详情页只查个位数行。
+   */
+  async getJournalEntriesWithSubject(transactionId: number): Promise<JournalEntryWithSubject[]> {
+    return this.db.query<JournalEntryWithSubject>(
+      `SELECT je.*, s.name as subjectName, s.code as subjectCode
+       FROM journal_entries je
+       LEFT JOIN accounting_subjects s ON je.subject_id = s.id
+       WHERE je.transaction_id = ?
+       ORDER BY je.id`,
+      [transactionId]
     )
   }
 

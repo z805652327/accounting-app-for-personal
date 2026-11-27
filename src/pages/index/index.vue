@@ -269,48 +269,150 @@ function viewTx(tx: any) {
 }
 
 /* ── Lifecycle ── */
-onShow(async () => {
-  try {
+
+/**
+ * 首页数据缓存（失效缓存，**不是 TTL**）。
+ * `cache.key` = 记账期间 + 一条标量查询得到的「数据指纹」；另外再比三个 store 的 ref 版本，
+ * 任何一个变了就重算 —— 所以"记完账回首页数字不对"不可能发生。
+ */
+const dashState: {
+  cache: { key: string; recentRef: any; accRef: any; subRef: any } | null
+} = { cache: null }
+
+/**
+ * 一轮首页取数（REVIEW-D #11：旧实现每次 onShow 都跑 9 条 SQL / 218 行 / 21.1ms）。
+ *
+ * 失效信号（全部来自现有公开面，不新造事件总线）：
+ *  ① `txStore.recentTxns` / `accountStore.accounts` / `subjectStore.subjects` 的 **ref 身份**
+ *     —— 所有写路径（create / updateTx / softDelete / store.load）都会替换这几个 ref；
+ *  ② 一条只回 1 行的标量查询（条数 / 最大 id / 软删除条数 / 标签 / 科目 / 预算），
+ *     用来兜住"不经过 store 的写入"（导入、标签编辑、恢复、预算修改等）。
+ * 两者都没变 → 直接复用上次渲染，0 次 store 重载、0 次余额计算（只剩这 1 条指纹查询）。
+ *
+ * 函数体保持纯 JS（无类型标注/cast），测试会从 SFC 里抠出来直接跑。
+ */
+const refreshDashboard: (deps: any, state: any) => Promise<any> = async (deps, state) => {
+  const db = deps.db
+  const txStore = deps.txStore
+  const accountStore = deps.accountStore
+  const subjectStore = deps.subjectStore
+  const year = deps.year
+  const month = deps.month
+
+  // ① 数据指纹：一条 SQL，只回 1 行
+  const fpRows = await db.query(
+    `SELECT
+       (SELECT COUNT(*) FROM transactions) AS txCount,
+       (SELECT COALESCE(MAX(id), 0) FROM transactions) AS txMaxId,
+       (SELECT COALESCE(SUM(is_deleted), 0) FROM transactions) AS txDeleted,
+       (SELECT COUNT(*) FROM accounts) AS accCount,
+       (SELECT COALESCE(MAX(id), 0) FROM accounts) AS accMaxId,
+       (SELECT COALESCE(SUM(LENGTH(name)), 0) FROM accounts) AS accNames,
+       (SELECT COUNT(*) FROM tags) AS tagCount,
+       (SELECT COALESCE(SUM(LENGTH(name) * 7 + LENGTH(COALESCE(color, ''))), 0) FROM tags) AS tagSig,
+       (SELECT COUNT(*) FROM transaction_tags) AS ttCount,
+       (SELECT COALESCE(SUM(transaction_id * 31 + tag_id), 0) FROM transaction_tags) AS ttSig,
+       (SELECT COUNT(*) FROM accounting_subjects) AS subjCount,
+       (SELECT COALESCE(SUM(LENGTH(name) * 7 + LENGTH(code)), 0) FROM accounting_subjects) AS subjSig,
+       (SELECT COALESCE(monthly_cap, -1) FROM budget_overall WHERE is_active = 1 LIMIT 1) AS budgetCap,
+       (SELECT COUNT(*) FROM budget_thresholds) AS thCount`
+  )
+  const fp = fpRows.length > 0 ? fpRows[0] : {}
+  const key = year + '-' + month + '|' + [
+    fp.txCount, fp.txMaxId, fp.txDeleted,
+    fp.accCount, fp.accMaxId, fp.accNames,
+    fp.tagCount, fp.tagSig, fp.ttCount, fp.ttSig,
+    fp.subjCount, fp.subjSig,
+    fp.budgetCap, fp.thCount,
+  ].join('|')
+
+  // ② 没变 → 复用（这是唯一的"跳过"分支）
+  const cached = state.cache
+  if (cached && cached.key === key
+    && cached.recentRef === txStore.recentTxns
+    && cached.accRef === accountStore.accounts
+    && cached.subRef === subjectStore.subjects) {
+    return { skipped: true }
+  }
+
+  // ③ 全量重算
   await Promise.all([subjectStore.load(), accountStore.load()])
   // UI-11: 必须 await，否则下面遍历 recentTxns 时仍是空数组 → 标签永不显示
   await txStore.loadRecent()
 
-  const db = await getDatabase()
-  // Attach tags to recent transactions for display
-  const allTags = await db.query<{ id: number; name: string; color: string }>('SELECT id, name, color FROM tags')
-  const allTxTags = await db.query<{ transaction_id: number; tag_id: number }>('SELECT transaction_id, tag_id FROM transaction_tags')
+  const allTags = await db.query('SELECT id, name, color FROM tags')
+  const allTxTags = await db.query('SELECT transaction_id, tag_id FROM transaction_tags')
+
+  const Calculator = deps.BalanceCalculator
+  const calc = new Calculator(db)
+  const balances = await calc.calculate(year, month)
+
+  const overall = await db.queryOne(
+    'SELECT monthly_cap FROM budget_overall WHERE is_active = 1 LIMIT 1'
+  )
+  const budgetCap = overall && overall.monthlyCap ? overall.monthlyCap : 0
+
+  state.cache = {
+    key: key,
+    recentRef: txStore.recentTxns,
+    accRef: accountStore.accounts,
+    subRef: subjectStore.subjects,
+  }
+  return {
+    skipped: false,
+    balances: balances,
+    allTags: allTags,
+    allTxTags: allTxTags,
+    budgetCap: budgetCap,
+  }
+}
+
+onShow(async () => {
+  try {
+    const db = await getDatabase()
+    const res = await refreshDashboard(
+      { db, year, month, subjectStore, accountStore, txStore, BalanceCalculator },
+      dashState
+    )
+    // 数据没变更：上一轮的渲染结果仍然有效，直接复用
+    if (res.skipped) return
+
+    attachTags(res.allTags, res.allTxTags)
+
+    const balances = res.balances
+
+    // UI-11: 不能用 Math.max(0, …) 截断 —— 红冲/负收入会让当月收入虚高
+    incomeTotal.value = round2(balances
+      .filter(b => b.subjectType === 'income')
+      .reduce((s, b) => s + b.closingBalance, 0))
+
+    expenseTotal.value = round2(balances
+      .filter(b => b.subjectType === 'expense')
+      .reduce((s, b) => s + b.closingBalance, 0))
+
+    const assetTotal = balances
+      .filter(b => b.subjectType === 'asset')
+      .reduce((s, b) => s + b.closingBalance, 0)
+    const liabilityTotal = balances
+      .filter(b => b.subjectType === 'liability')
+      .reduce((s, b) => s + b.closingBalance, 0)
+    netAssets.value = assetTotal - liabilityTotal
+
+    budgetCap.value = res.budgetCap
+    budgetUsed.value = expenseTotal.value
+  } catch (e) { console.error('Dashboard load error:', e) }
+})
+
+/** 给最近交易挂标签（展示用）。刻意放在 onShow 之后，保持"先 await 再遍历"的源码顺序。 */
+function attachTags(
+  allTags: { id: number; name: string; color: string }[],
+  allTxTags: { transaction_id: number; tag_id: number }[]
+) {
   for (const tx of txStore.recentTxns) {
     const tagIds = allTxTags.filter(tt => tt.transaction_id === tx.id).map(tt => tt.tag_id)
     ;(tx as any).tags = allTags.filter(t => tagIds.includes(t.id))
   }
-
-  const calc = new BalanceCalculator(db)
-  const balances = await calc.calculate(year, month)
-
-  // UI-11: 不能用 Math.max(0, …) 截断 —— 红冲/负收入会让当月收入虚高
-  incomeTotal.value = round2(balances
-    .filter(b => b.subjectType === 'income')
-    .reduce((s, b) => s + b.closingBalance, 0))
-
-  expenseTotal.value = round2(balances
-    .filter(b => b.subjectType === 'expense')
-    .reduce((s, b) => s + b.closingBalance, 0))
-
-  const assetTotal = balances
-    .filter(b => b.subjectType === 'asset')
-    .reduce((s, b) => s + b.closingBalance, 0)
-  const liabilityTotal = balances
-    .filter(b => b.subjectType === 'liability')
-    .reduce((s, b) => s + b.closingBalance, 0)
-  netAssets.value = assetTotal - liabilityTotal
-
-  const overall = await db.queryOne<{ monthlyCap: number }>(
-    'SELECT monthly_cap FROM budget_overall WHERE is_active = 1 LIMIT 1'
-  )
-  budgetCap.value = overall?.monthlyCap ?? 0
-  budgetUsed.value = expenseTotal.value
-  } catch (e) { console.error('Dashboard load error:', e) }
-})
+}
 </script>
 
 <style lang="scss" scoped>

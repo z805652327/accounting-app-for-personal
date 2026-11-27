@@ -76,12 +76,21 @@ async function doSelected() {
   if (selectedIds.value.length === 0) return
   const db = await getDatabase()
   const svc = new PendingService(db)
-  for (const id of selectedIds.value) {
-    const item = list.value.find(i => i.id === id)
-    if (item) await svc.execute(item)
+  const items = list.value.filter(i => selectedIds.value.includes(i.id))
+  if (items.length === 0) return
+  try {
+    // 整批一个事务：要么全成功，要么整批回滚（不会出现"前几条已入账、第 N 条失败"的半截）
+    const res = await svc.executeBatch(items)
+    await load()
+    if (res.rolledBack || res.failed.length > 0) {
+      uni.showToast({ title: `执行失败，已全部回滚：${res.failed[0]?.error ?? ''}`, icon: 'none' })
+    } else {
+      uni.showToast({ title: `已执行 ${res.executed} 项`, icon: 'success' })
+    }
+  } catch (e: any) {
+    await load()
+    uni.showToast({ title: e?.message || '执行失败', icon: 'none' })
   }
-  await load()
-  uni.showToast({ title: `已执行 ${selectedIds.value.length} 项`, icon: 'success' })
 }
 
 async function doDismissAll() {

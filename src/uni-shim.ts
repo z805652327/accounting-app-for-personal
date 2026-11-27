@@ -17,6 +17,38 @@ export const onLoad = (fn: (opt?: any) => void) => onMounted(() => {
 })
 export const onReady = (fn: () => void) => onMounted(() => fn())
 
+// ---------------------------------------------------------------------------
+// 选中的本地文件
+//
+// `chooseFile` / `chooseImage` 交回的是 `blob:` URL。老代码在 import.vue 里直接
+// `fetch(blobUrl)` 读内容 —— 在 Electron 生产环境会被 CSP 的 connect-src 拦成
+// `Failed to fetch`，于是「导入数据」点了没有任何反应（BF-12）。
+//
+// 这里把真正的 File 对象按 URL 登记下来，读内容时优先用 `file.text()`：
+// 读内存里已有的 Blob 不经过网络栈，不受 connect-src 约束；登记不到才回落 fetch。
+// ---------------------------------------------------------------------------
+type PickedFile = { text: () => Promise<string> }
+const pickedFiles = new Map<string, PickedFile>()
+
+/** 登记一个选中的文件（导出给测试用；产品路径由 chooseFile/chooseImage 自动登记） */
+export function registerPickedFile(url: string, file: PickedFile): void {
+  pickedFiles.set(url, file)
+}
+
+/** 把 blob: URL 读成文本：优先返回内存里的原始 File，读不到才走 fetch */
+export async function readPickedFileText(url: string): Promise<string> {
+  const file = pickedFiles.get(url)
+  if (file) {
+    try {
+      return await file.text()
+    } catch {
+      // 落回 fetch：某些环境里 Blob.text 不可用
+    }
+  }
+  const resp = await fetch(url)
+  return await resp.text()
+}
+
 // Uni API
 const uni = {
   navigateTo({ url }: { url: string }) {
@@ -104,7 +136,9 @@ const uni = {
     input.onchange = () => {
       const file = input.files?.[0]
       if (file && success) {
-        success({ tempFilePaths: [URL.createObjectURL(file)] })
+        const url = URL.createObjectURL(file)
+        registerPickedFile(url, file)
+        success({ tempFilePaths: [url] })
       }
     }
     input.click()
@@ -120,7 +154,11 @@ const uni = {
       const files: string[] = []
       for (let i = 0; i < (input.files?.length || 0); i++) {
         const file = input.files![i]
-        if (file) files.push(URL.createObjectURL(file))
+        if (file) {
+          const url = URL.createObjectURL(file)
+          registerPickedFile(url, file)
+          files.push(url)
+        }
       }
       if (success) success({ tempFilePaths: files })
     }

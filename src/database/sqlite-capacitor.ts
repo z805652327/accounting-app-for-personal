@@ -1,11 +1,21 @@
 import type { IDatabase } from '@/database'
 import initSqlJs from 'sql.js'
-import { encodeSnapshot, decodeSnapshot } from './sqlite-h5'
+import { encodeSnapshot, decodeSnapshot, locateWasm } from './sqlite-h5'
+import { camelKeys } from './sqlite-app'
 
 type SqlJsDatabase = any
 
 const DB_FILENAME = 'accounting.db'
 const LEGACY_STORAGE_KEY = 'accounting_db_capacitor'
+
+/**
+ * 合批窗口（ms）。与 h5 端同一个口径（REVIEW-D §P0）：窗口内多次写只落盘一次，
+ * 而不是「每次写都 export 整个库 + 过桥写文件 + 写 localStorage 两份」。
+ *
+ * 安全边界同样不推迟：`transaction()` 退出时 `await flushNow()`，
+ * 卸载/切后台走同步 `flushSync()`（只写 localStorage，不会被打断）。
+ */
+const SAVE_WINDOW_MS = 250
 
 async function getFilesystem(): Promise<any> {
   try {
@@ -22,7 +32,10 @@ async function getFilesystem(): Promise<any> {
 export class CapacitorDatabase implements IDatabase {
   private db: SqlJsDatabase | null = null
   private flushing = false
-  private lastFlush = Promise.resolve()
+  /** 串行化的落盘链：所有 flush 排队执行，避免并发 export */
+  private flushChain: Promise<void> = Promise.resolve()
+  private saveScheduled = false
+  private saveTimer: ReturnType<typeof setTimeout> | null = null
   private txDepth = 0
   private lastSaveFailed = false
   private lastPersistAt = 0
@@ -77,7 +90,9 @@ export class CapacitorDatabase implements IDatabase {
     this.db = saved ? new SQL.Database(saved) : new SQL.Database()
     this.applyPragmas()
 
+    // 三条卸载/切后台路径：合批窗口内切走不能丢数据（同步、只写 localStorage）
     window.addEventListener('beforeunload', () => this.flushSync())
+    window.addEventListener('pagehide', () => this.flushSync())
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) this.flushSync()
     })
@@ -90,14 +105,14 @@ export class CapacitorDatabase implements IDatabase {
 
   private async getSqlJs(): Promise<any> {
     return initSqlJs({
-      locateFile: (file: string) => file
+      locateFile: locateWasm
     })
   }
 
   async close(): Promise<void> {
     try {
-      await this.lastFlush
-      await this.flush()
+      await this.flushNow()
+      await this.flushChain
     } finally {
       this.db?.close()
       this.db = null
@@ -117,6 +132,57 @@ export class CapacitorDatabase implements IDatabase {
   /** 上次成功落盘的时间戳（ms）。未落盘过为 0 —— 可用于 UI 的"已保存"提示 */
   get lastPersistedAt(): number {
     return this.lastPersistAt
+  }
+
+  /** 取消排队中的合批落盘（不落盘） */
+  private cancelScheduled(): void {
+    if (this.saveTimer !== null) {
+      clearTimeout(this.saveTimer)
+      this.saveTimer = null
+    }
+    this.saveScheduled = false
+  }
+
+  /**
+   * 立即落盘并等待完成。
+   *
+   * 语义：`await flushNow()` 返回 ⇒ 文件副本与 localStorage 副本都已写完
+   * （`transaction()` 退出、`close()` 用它）。合批只减少「多久落一次」，
+   * 不改变「await 返回就安全」这一点。
+   *
+   * 这里**不额外**再调 `flushSync()`：flush 已经把同一份快照写进文件与 localStorage，
+   * 多写一次只会让"每次落盘两份"变成"三份"（REVIEW-D §P1 已经在抱怨双写体积）。
+   * 卸载/切后台那种"不能 await"的场景才走 flushSync。
+   */
+  async flushNow(): Promise<void> {
+    this.cancelScheduled()
+    await this.enqueueFlush()
+  }
+
+  /** 把一次落盘排进串行链，返回「这次落盘完成」的 promise */
+  private enqueueFlush(): Promise<void> {
+    const run = this.flushChain.then(() => this.flush())
+    // 链本身吞错：单次失败不能阻断后续落盘（失败已记在 lastSaveFailed + 事件里）
+    this.flushChain = run.then(() => {}, () => {})
+    return run
+  }
+
+  /**
+   * 把落盘排进 250ms 时间窗：窗口内无论写多少次，只落盘一次。
+   * 与旧实现（每次写都链一次 flush）相比只减少落盘次数，不推迟安全性。
+   */
+  private scheduleSave(): void {
+    if (this.txDepth > 0) return // 事务退出时 await flushNow() 统一落一次
+    if (this.saveScheduled) return
+    this.saveScheduled = true
+    this.saveTimer = setTimeout(() => {
+      this.saveTimer = null
+      this.saveScheduled = false
+      void this.enqueueFlush()
+    }, SAVE_WINDOW_MS)
+    // Node（测试环境）里不要因为这个计时器拖住进程退出
+    const timer = this.saveTimer as unknown as { unref?: () => void }
+    if (timer && typeof timer.unref === 'function') timer.unref()
   }
 
   /** 同步应急快照：切后台/卸载前调用，只写 localStorage（同步、不会被打断） */
@@ -175,28 +241,26 @@ export class CapacitorDatabase implements IDatabase {
     }
   }
 
-  /** Chain flushes to avoid concurrent writes */
-  private chainFlush(): void {
-    if (this.txDepth > 0) return // COMMIT 时统一补
-    this.lastFlush = this.lastFlush.then(() => this.flush()).catch(() => { /* 已记录 */ })
-  }
-
   async execute(sql: string, params?: any[]): Promise<void> {
     this.db!.run(sql, params)
-    this.chainFlush()
+    this.scheduleSave()
   }
 
   async query<T>(sql: string, params?: any[]): Promise<T[]> {
     const stmt = this.db!.prepare(sql)
     if (params) stmt.bind(params)
     const results: T[] = []
+    // 列名只解析一次（REVIEW-D §P2）：同一个 statement 的行必然同构
+    let keys: string[] | null = null
+    let targets: string[] | null = null
     while (stmt.step()) {
       const row = stmt.getAsObject() as Record<string, unknown>
-      const mapped: Record<string, unknown> = {}
-      for (const key of Object.keys(row)) {
-        const camelKey = key.replace(/_([a-z])/g, (_, c) => c.toUpperCase())
-        mapped[camelKey] = row[key]
+      if (keys === null) {
+        keys = Object.keys(row)
+        targets = camelKeys(keys)
       }
+      const mapped: Record<string, unknown> = {}
+      for (let i = 0; i < keys.length; i++) mapped[targets![i]] = row[keys[i]]
       results.push(mapped as T)
     }
     stmt.free()
@@ -210,7 +274,7 @@ export class CapacitorDatabase implements IDatabase {
 
   async insert(sql: string, params?: any[]): Promise<number> {
     this.db!.run(sql, params)
-    this.chainFlush()
+    this.scheduleSave()
     return (this.db!.exec("SELECT last_insert_rowid() as id")[0]?.values[0]?.[0] as number) ?? 0
   }
 
@@ -226,7 +290,11 @@ export class CapacitorDatabase implements IDatabase {
       throw e
     } finally {
       this.txDepth--
-      if (this.txDepth === 0) this.chainFlush()
+      // 事务退出必须落盘完成后再返回：合批窗口不适用于事务边界。
+      // 落盘失败已由 flush/flushSync 内部记录并派发事件，这里不能覆盖原始异常。
+      if (this.txDepth === 0) {
+        try { await this.flushNow() } catch { /* 已记录 */ }
+      }
     }
   }
 }

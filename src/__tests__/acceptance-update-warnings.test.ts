@@ -20,7 +20,10 @@ const read = (p: string) => fs.readFileSync(path.join(ROOT, p), 'utf8')
 describe('编辑交易告警的透出链路（Lead 接线部分）', () => {
   it('store 的 updateTx 接住并返回 warnings（不再丢弃）', () => {
     const src = read('src/stores/transactions.ts')
-    expect(src.includes('const { warnings } = await builder.update(')).toBe(true)
+    // 只要求「warnings 被解构出来并把 builder.update 的结果接住」，不锁定外层是
+    // 直接 await 还是被 atomic() 包了一层（WP 重构后包了一层事务，语义没变）。
+    expect(/const\s*\{\s*warnings\s*\}\s*=\s*await\s+(atomic\(|builder\.update\()/.test(src)).toBe(true)
+    expect(/await\s+builder\.update\(/.test(src) || /const\s*\{\s*warnings\s*\}\s*=\s*await\s+builder\.update\(/.test(src)).toBe(true)
     expect(src.includes('return warnings')).toBe(true)
     // 仍然要刷新列表、保留标签写入
     expect(src.includes('await loadRecent()')).toBe(true)

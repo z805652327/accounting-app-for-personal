@@ -5,3 +5,5 @@ dist/
 android/
 ios/
 release/
+# 测试跑出来的快照产物（WK2 的辅助分析页改造前后对比等）
+tmp-*/

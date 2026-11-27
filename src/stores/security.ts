@@ -327,3 +327,186 @@ export function resetPinGate(): void {
   pinGate.busy = false
   pinGate.resolve = null
 }
+
+// ---------------------------------------------------------------------------
+// 切后台自动重锁（审查：只锁启动、切后台永不重锁）
+//
+// 设计要点：
+//   · 纯时间戳差，**不轮询**（不用 setInterval）：隐藏时记下时间，回前台比一次。
+//     后台期间定时器会被浏览器节流/冻结，轮询本来就不可靠。
+//   · Electron 最小化/失焦同样是 Chromium 驱动 `document.visibilitychange`
+//     （minimize → hidden），所以这一条路径就能覆盖桌面端，
+//     不需要额外的「主进程通道」。
+//   · 闸门状态机留在 App.vue（status = 'locked' → 复用既有的「不渲染 router-view」分支）。
+// ---------------------------------------------------------------------------
+
+/** 进入后台超过这个时长（毫秒）再回前台，立即重新上锁。可配置。 */
+export const BACKGROUND_LOCK_DELAY_MS = 60_000
+
+/**
+ * 回前台时是否必须重新上锁。
+ * 纯函数：只比较时间戳差，负数（系统时钟被回拨）视为「不锁」，避免误锁成死循环。
+ */
+export function shouldRelockOnResume(
+  hiddenAtMs: number | null | undefined,
+  nowMs: number,
+  thresholdMs: number = BACKGROUND_LOCK_DELAY_MS,
+): boolean {
+  if (hiddenAtMs === null || hiddenAtMs === undefined) return false
+  if (!Number.isFinite(hiddenAtMs) || !Number.isFinite(nowMs)) return false
+  const threshold = Number.isFinite(thresholdMs) ? thresholdMs : BACKGROUND_LOCK_DELAY_MS
+  const elapsed = nowMs - hiddenAtMs
+  if (elapsed < 0) return false
+  return elapsed >= threshold
+}
+
+export interface BackgroundLockController {
+  /** 文档隐藏 / 窗口失焦：记录时间戳（重复调用以最后一次为准） */
+  noteHidden(atMs?: number): void
+  /** 文档可见 / 窗口重新聚焦：超过阈值就触发 onLock，返回是否真的上锁 */
+  noteVisible(atMs?: number): boolean
+  /** 当前是否处于「已隐藏」状态 */
+  isHidden(): boolean
+  /** 已隐藏多少毫秒（未隐藏时返回 0） */
+  hiddenFor(nowMs?: number): number
+  /** 丢弃隐藏时间戳（例如已上锁后调用，避免下一次误锁） */
+  reset(): void
+}
+
+/**
+ * 后台重锁控制器。
+ * `isEnabled` 为假（没设 PIN）时永远不上锁 —— 需求 d。
+ * 每次「隐藏 → 可见」是一个独立周期：无论是否上锁都会清空时间戳，不跨周期累加。
+ *
+ * **重复投递必须幂等**（Android 上 `visibilitychange` 与 `@capacitor/app` 的
+ * `appStateChange` 会同时/先后各投一次）：
+ *   · `noteHidden` 连续调用**保留最早那次**的时间戳 —— 否则后来的事件会把计时起点
+ *     往后推，永远算不到 90 秒；
+ *   · `noteVisible` 只有第一次能结算（第一个调用就把 hiddenAt 清掉），不会重复上锁。
+ */
+export function createBackgroundLockController(options: {
+  onLock: () => void
+  isEnabled?: () => boolean
+  thresholdMs?: number
+  now?: () => number
+}): BackgroundLockController {
+  const thresholdMs = options.thresholdMs ?? BACKGROUND_LOCK_DELAY_MS
+  const now = options.now ?? (() => Date.now())
+  const isEnabled = options.isEnabled ?? (() => true)
+  let hiddenAt: number | null = null
+
+  return {
+    noteHidden(atMs?: number) {
+      // 幂等：已经在「隐藏」周期里就不刷新起点（多路事件都会走到这里）
+      if (hiddenAt !== null) return
+      hiddenAt = atMs ?? now()
+    },
+    noteVisible(atMs?: number): boolean {
+      if (hiddenAt === null) return false
+      const current = atMs ?? now()
+      const elapsed = hiddenAt
+      hiddenAt = null // 无论结果如何都结束本周期 —— 第二个 noteVisible 自然变成 no-op
+      if (!isEnabled()) return false
+      if (!shouldRelockOnResume(elapsed, current, thresholdMs)) return false
+      options.onLock()
+      return true
+    },
+    isHidden() {
+      return hiddenAt !== null
+    },
+    hiddenFor(nowMs?: number): number {
+      if (hiddenAt === null) return 0
+      const delta = (nowMs ?? now()) - hiddenAt
+      return delta > 0 ? delta : 0
+    },
+    reset() {
+      hiddenAt = null
+    },
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 渲染闸门（视图层唯一判据）
+// ---------------------------------------------------------------------------
+
+export type AppGateStatus = 'booting' | 'locked' | 'locked-out' | 'ready' | 'error'
+
+/**
+ * 只有 `ready` 才允许挂载账本（`<router-view>`）。
+ * 任何新增状态如果忘了在这里登记，都会得到 false —— fail-closed。
+ */
+export function shouldRenderLedger(status: AppGateStatus | string): boolean {
+  return status === 'ready'
+}
+
+/**
+ * 刷新「PIN 是否启用」的快照。
+ *
+ * 为什么需要：`App.vue` 的 `pinEnabled` 是 bootstrap 时读的一次快照，而用户可能
+ * **不重启**就在设置页开启/关闭应用锁。回前台时重读一次，切后台重锁才会跟着设置走。
+ *
+ * 失败语义：读库抛错 → **保留旧值**，绝不返回 false。
+ * 一次读失败就把 `pinEnabled` 置 false 等于 fail-open（锁凭空消失），比漏锁更危险。
+ */
+export async function refreshPinEnabledFlag(
+  db: IDatabase | null | undefined,
+  current: boolean,
+): Promise<boolean> {
+  if (!db) return current
+  try {
+    return await isPinEnabled(db)
+  } catch {
+    return current
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Electron 只读模式接线（WP-G 的主进程守卫留了能力，渲染端原来没调）
+//
+// 主进程在「锁定态」会拒绝一切写操作、只放行 `SELECT … FROM app_settings`。
+// 这两个方法是**可选**的：h5 / capacitor / app 三端根本没实现，所以走鸭子类型
+// （不改 `IDatabase` 接口，避免影响其他作用域）。
+// ---------------------------------------------------------------------------
+
+export interface DbLockBridge {
+  setLockState?: (locked: boolean) => Promise<unknown>
+  markBootstrapComplete?: () => Promise<unknown>
+}
+
+function asLockBridge(db: IDatabase): DbLockBridge {
+  return db as unknown as DbLockBridge
+}
+
+/**
+ * 把锁状态同步给主进程。返回是否真的送达（非 Electron 端恒为 false，静默 no-op）。
+ * 失败不能影响 UI：主进程守卫只是纵深防御，锁屏本身由渲染端闸门负责。
+ */
+export async function syncDbLockState(
+  db: IDatabase | null | undefined,
+  locked: boolean,
+): Promise<boolean> {
+  if (!db) return false
+  const bridge = asLockBridge(db)
+  if (typeof bridge.setLockState !== 'function') return false
+  try {
+    await bridge.setLockState(locked)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** 首屏初始化完成 → 关掉主进程的 DDL 宽限窗口。非 Electron 端 no-op。 */
+export async function markDbBootstrapComplete(
+  db: IDatabase | null | undefined,
+): Promise<boolean> {
+  if (!db) return false
+  const bridge = asLockBridge(db)
+  if (typeof bridge.markBootstrapComplete !== 'function') return false
+  try {
+    await bridge.markBootstrapComplete()
+    return true
+  } catch {
+    return false
+  }
+}

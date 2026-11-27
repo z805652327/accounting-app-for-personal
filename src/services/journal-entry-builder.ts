@@ -262,10 +262,11 @@ export class JournalEntryBuilder {
       await this.persistSideEffects(txId, normalized)
 
       const splitSvc = new SplitTransactionService(this.db)
+      // 编辑后「不再分拆」或分拆行数变少时，旧 split_transactions 会残留 →
+      // 报表/只读分析按分拆科目汇总会多算。这里一律先清后写（空数组 = 纯清理）。
+      await splitSvc.deleteByTransaction(txId)
       if (normalized.splits && normalized.splits.length > 0) {
         await splitSvc.saveSplits(txId, normalized.splits)
-      } else if (normalized.splits && normalized.splits.length === 0) {
-        await splitSvc.deleteByTransaction(txId)
       }
 
       const changes: Record<string, { old: any; new: any }> = {}
@@ -746,10 +747,18 @@ export class JournalEntryBuilder {
     )
   }
 
+  /**
+   * 处置固定资产 → 折旧配置终止。
+   *
+   * 第四轮 P1：这里必须写 `is_active = 2`（"因处置终止"）而不是 0。
+   * 0 留给"用户显式停用 / 提前终止"（永久有效）；2 让 `DepreciationService` 能派生：
+   * 处置交易被软删/永久删后自动恢复可折旧，恢复处置后自动重新终止（且天然幂等）。
+   * 旧实现写 0，处置被删掉后配置永远停在 0 → 该资产永久不再计提，用户无从发现。
+   */
   private async persistAssetDisposeSideEffects(input: JournalInput): Promise<void> {
     if (!input.l3SubjectId) return
     await this.db.execute(
-      'UPDATE depreciation_configs SET is_active = 0 WHERE account_id = ?',
+      'UPDATE depreciation_configs SET is_active = 2 WHERE account_id = ?',
       [input.l3SubjectId]
     )
   }

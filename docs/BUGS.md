@@ -117,6 +117,11 @@ CREATE INDEX idx_tx_deleted   ON transactions(is_deleted, deleted_at);
 >   ③ **转账口径判断**：`classifyCashFlow('transfer')` 保持 `null`（现金↔现金内部搬运、净额 0），但**现金 → 负债账户**（还信用卡/还款，`add.vue` 转账目标可直接选负债账户）按对方科目/账户性质归为 **financing**；对方是资产账户 → investing；对方科目配了 `cash_flow_category` 则以配置为准（RG-05 优先）。行名显示为「转账（招行信用卡）」。
 > - 第三轮新增测试：`src/__tests__/WD-cashflow.test.ts`（转账还卡 `opening + netIncrease === closingCash`、未分类差额 `unclassifiedNet`、现金↔现金转账不计、3 月期末 === 4 月期初、跨年 12 月期末 === 1 月期初）。
 > - 给 WP-F 的提示：`pages/reports/cash-flow.vue` 目前只显示 `netIncrease`；若 `unclassifiedNet !== 0`，建议加一行「未分类现金变动」说明差额，否则用户会看到"净增加额 0 但期末余额变了"。
+> - **【P0，桌面端实测】年末结账后资产负债表不平 — 已修（WP-D 第五轮）**：
+>   - 根因：`report-generator.ts` 把权益里「本期结余」整行**无条件覆盖**成 `incomeTotal − expenseTotal`（累计损益）。结账分录是 `Dr 302 / Cr 301`，结完账 301=11800、302=−6800，覆盖后 302 的 −6800 被丢掉 → 净资产 11800+6800=18600（资产 11800）→ 不平。
+>   - 口径（Lead 定，外部 SQL 实证）：**报表「本期结余」= 累计损益 + 302 账面余额**。结账前 6800+0=6800；结账后 6800+(−6800)=0。恒等式：`净资产合计 === 301余额 + 302余额 + 累计损益`（其余权益行如 303 按账面值相加）`=== 资产合计`。
+>   - `pages/settings/year-end-close.vue` 同时修 5 处：结账成功后 `await loadData()`（并显示「本轮结转 ¥X」）、整段包 `db.transaction`（不再可能留单腿分录）、分录日期改 `period` 期末（`new Date(y, m, 0)`，不再用"今天"）、按年度 `note='年末结账' AND is_deleted=0` 的重复结账守卫、预览行改为显示「已结转 / 将要结转」而不是恒定的 ¥0。
+>   - 新增测试：`src/__tests__/WD-year-end-close.test.ts`（结账前/后平衡、302 真实余额仍计入、连续两年、亏损年度方向相反、利润表不受影响、交易层只 1 笔平衡 transfer 且日期=期末，外加页面 5 项修复的源码契约）。
 
 ### WP-E 折旧/摊销/定期/待办/初始化 — 写作用域 `depreciation.service.ts`、`amortization.service.ts`、`recurring.service.ts`、`pending.service.ts`、`setup.service.ts`
 

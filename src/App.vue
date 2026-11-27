@@ -31,7 +31,10 @@
         <div class="boot-btn" @click="retryBoot">重试</div>
       </div>
     </div>
-    <template v-else>
+    <!-- 只有 ready 才挂载账本。显式走 shouldRenderLedger()（stores/security.ts 里的唯一判据），
+         而不是裸 `v-else`：以后新增任何状态（例如 relocking）忘了登记，会落到下面那个空兜底分支，
+         而不是静默地把 router-view 挂起来。 -->
+    <template v-else-if="shouldRenderLedger(status)">
       <div style="flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;padding-bottom:60px;">
         <router-view />
       </div>
@@ -47,6 +50,8 @@
         </div>
       </div>
     </template>
+    <!-- 兜底：未知状态一律不渲染账本（fail-closed） -->
+    <div v-else class="boot-veil" data-gate="unknown"></div>
     <PinDialog />
     <ActionSheet />
     <ModalDialog />
@@ -62,6 +67,15 @@ import ActionSheet from '@/components/ActionSheet.vue'
 import ModalDialog from '@/components/ModalDialog.vue'
 import PinDialog from '@/components/PinDialog.vue'
 import { readPinState, requestPinUnlock, FORGOT_PIN_HELP } from '@/stores/security'
+import {
+  BACKGROUND_LOCK_DELAY_MS,
+  createBackgroundLockController,
+  refreshPinEnabledFlag,
+  shouldRenderLedger,
+  syncDbLockState,
+  markDbBootstrapComplete,
+} from '@/stores/security'
+import type { AppGateStatus } from '@/stores/security'
 import type { IDatabase } from '@/database'
 
 const router = useRouter()
@@ -83,10 +97,12 @@ function switchTab(i: number) {
   router.push(tabs[i].path)
 }
 
-type BootStatus = 'booting' | 'locked' | 'locked-out' | 'ready' | 'error'
+type BootStatus = AppGateStatus
 const status = ref<BootStatus>('booting')
 const bootError = ref('')
 const saveFailed = ref(false)
+/** 是否设置了应用密码 —— 没设就永远不重锁（需求 d） */
+const pinEnabled = ref(false)
 let dbRef: IDatabase | null = null
 
 // 落盘失败事件由 sqlite-h5 / sqlite-capacitor 在写失败时派发（配额溢出、序列化失败等）。
@@ -143,8 +159,12 @@ async function bootstrap() {
 
     // ---- UI-01 闸门：先于任何页面渲染与数据加载 ----
     const pinState = await readPinState(db)
+    pinEnabled.value = pinState.enabled
     if (pinState.enabled) {
       status.value = 'locked'
+      // Electron：先让主进程进入只读模式（锁定期间拒绝一切写、业务表读取），
+      // 再弹输入框 —— 顺序不能反，否则闸门显示到 setLockState 之间有一帧可读写窗口。
+      await syncDbLockState(db, true)
       await nextTick()
       hideSplash()
       const unlocked = await requestPinUnlock()
@@ -152,6 +172,7 @@ async function bootstrap() {
         status.value = 'locked-out'
         return
       }
+      await syncDbLockState(db, false)
     }
 
     status.value = 'ready'
@@ -159,6 +180,8 @@ async function bootstrap() {
     hideSplash()
 
     await initAfterUnlock(db)
+    // 首屏初始化完成 → 关掉主进程的 DDL 宽限窗口（WP-G 的 markBootstrapComplete 一直没有调用点）
+    await markDbBootstrapComplete(db)
   } catch (e: any) {
     // 审查 E 的 P2：快照损坏时 init() 抛的是"已停止启动以免覆盖原数据"，
     // 这里若吞掉并进 ready，用户会看到一个空账本、还以为数据没了（更糟的是下一次写入会覆盖原文件）。
@@ -168,6 +191,144 @@ async function bootstrap() {
     status.value = 'error'
     hideSplash()
   }
+}
+
+/**
+ * 切后台超时重锁。
+ * 走 `document.visibilitychange`：Electron 最小化 / Capacitor 切到后台都会让它变 hidden，
+ * 不需要主进程通道。窗口失焦（blur/focus）也喂给同一个控制器，作为桌面端的补强。
+ * 判定完全靠时间戳差（`BACKGROUND_LOCK_DELAY_MS`），不做任何轮询。
+ */
+const relock = createBackgroundLockController({
+  thresholdMs: BACKGROUND_LOCK_DELAY_MS,
+  isEnabled: () => pinEnabled.value,
+  onLock: () => { void lockApp() },
+})
+
+/**
+ * 回前台的**统一入口**（visibilitychange / focus / appStateChange 三路都走这里）。
+ *
+ * 顺序很重要：先刷新「PIN 是否启用」，再结算重锁周期。
+ * 因为用户可能不重启就在设置页开了锁 —— 那时 `pinEnabled` 还是旧值 false，
+ * 直接 noteVisible() 会按「没设密码」放行（漏锁）。
+ */
+async function handleVisible() {
+  await refreshPinEnabled()
+  relock.noteVisible()
+}
+
+/**
+ * 重读 PIN 启用状态（只在 ready 时做：锁定态/引导态没有可用的业务上下文）。
+ * 读失败保留旧值 —— 见 refreshPinEnabledFlag 的 fail-closed 说明。
+ */
+async function refreshPinEnabled() {
+  if (status.value !== 'ready') return
+  pinEnabled.value = await refreshPinEnabledFlag(dbRef, pinEnabled.value)
+}
+
+function onVisibilityChange() {
+  if (typeof document === 'undefined') return
+  if (document.visibilityState === 'hidden') relock.noteHidden()
+  else void handleVisible()
+}
+
+function onWindowBlur() { relock.noteHidden() }
+function onWindowFocus() { void handleVisible() }
+
+if (typeof document !== 'undefined') {
+  document.addEventListener('visibilitychange', onVisibilityChange)
+}
+if (typeof window !== 'undefined') {
+  window.addEventListener('blur', onWindowBlur)
+  window.addEventListener('focus', onWindowFocus)
+}
+
+// ---------------------------------------------------------------------------
+// 原生壳的 appStateChange（Android WebView 有些 ROM 切后台根本不派发
+// visibilitychange，这是唯一可靠的信号）。
+//
+// 关键约束：
+//   1. 与 visibilitychange / blur / focus 共用**同一个** relock 控制器 ——
+//      多路事件都只是 noteHidden/noteVisible，控制器内部幂等，不会出现两条独立计时；
+//   2. 字面量 dynamic import（可被 Vite 打包）：包不存在时构建会直接报错，
+//      而不是像「变量 specifier」那样在运行期静默解析失败；运行期拿不到则 catch 降级；
+//   3. 只在真机上注册（H5 / Electron 的 Capacitor.isNativePlatform() 为假）。
+// ---------------------------------------------------------------------------
+type NativeListenerHandle = { remove?: () => Promise<void> | void }
+let nativeAppPlugin: any = null
+let nativeAppStateHandle: NativeListenerHandle | null = null
+
+async function wireNativeAppState() {
+  if (typeof window === 'undefined') return
+  const capacitor = (window as any).Capacitor
+  if (!capacitor || typeof capacitor.isNativePlatform !== 'function') return
+  try {
+    if (!capacitor.isNativePlatform()) return
+  } catch {
+    return
+  }
+  try {
+    // 注意：这里必须是**能被 Vite 静态分析的字面量** dynamic import。
+    // `@capacitor/app` 是 bare specifier，如果改用「变量 specifier + vite 忽略注释」的写法，
+    // 模块不会被一起打包，浏览器运行期又没有 import map → 解析失败 → 整个监听静默失效
+    // （恰恰是这个功能最不能出的问题）。依赖已声明在 package.json（8.1.2），构建期可解析；
+    // 万一有人删掉依赖，WI2-relock 的守卫测试会红，不会退化成静默 no-op。
+    const mod: any = await import('@capacitor/app')
+    const nativeApp = mod?.App ?? mod?.default
+    if (!nativeApp || typeof nativeApp.addListener !== 'function') return
+    nativeAppPlugin = nativeApp
+    nativeAppStateHandle = await nativeApp.addListener(
+      'appStateChange',
+      (state: { isActive?: boolean }) => {
+        // 与 visibilitychange / focus 走**同一个入口**：内部幂等，双投递不会打乱阈值，
+        // 刷新 PIN 启用状态也只有一份实现（别写第二份）
+        if (state?.isActive === false) relock.noteHidden()
+        else if (state?.isActive === true) void handleVisible()
+      },
+    )
+  } catch {
+    /* 运行时拿不到插件（H5 / Electron / 未 cap sync）：只靠 visibilitychange + blur/focus */
+  }
+}
+
+async function unwireNativeAppState() {
+  try {
+    await nativeAppStateHandle?.remove?.()
+  } catch { /* 已卸载 */ }
+  nativeAppStateHandle = null
+  try {
+    await nativeAppPlugin?.removeAllListeners?.()
+  } catch { /* 插件不可用 */ }
+  nativeAppPlugin = null
+}
+
+void wireNativeAppState()
+
+onUnmounted(() => {
+  relock.reset()
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('visibilitychange', onVisibilityChange)
+  }
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('blur', onWindowBlur)
+    window.removeEventListener('focus', onWindowFocus)
+  }
+  void unwireNativeAppState()
+})
+
+/** 重新上锁：复用启动闸门那条路径（locked 分支不渲染 router-view）。 */
+async function lockApp() {
+  if (status.value !== 'ready') return
+  status.value = 'locked'
+  await syncDbLockState(dbRef, true)
+  await nextTick()
+  const unlocked = await requestPinUnlock()
+  if (!unlocked) {
+    status.value = 'locked-out'
+    return
+  }
+  status.value = 'ready'
+  await syncDbLockState(dbRef, false)
 }
 
 async function retryBoot() {
@@ -185,8 +346,10 @@ async function retryUnlock() {
     return
   }
   status.value = 'ready'
+  await syncDbLockState(dbRef, false)
   try {
     await initAfterUnlock(dbRef)
+    await markDbBootstrapComplete(dbRef)
   } catch (e) {
     console.error('Init error:', e)
   }

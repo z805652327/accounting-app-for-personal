@@ -164,23 +164,25 @@ describe('BF-03 / BF-04 (P1) capacitor.config.json 合法且用 https 安全上�
 })
 
 describe('BF-05 (P1) index.html 的远程字体不得阻塞首屏', () => {
-  it('每个远程样式表都是 media="print" + onload 异步加载', () => {
+  /**
+   * ⚠️ 契约已被评审轮次 WI2 取代（2026-11-28，wp-f1-shell 改）：
+   * 原来是「远程字体必须异步加载」，现在需求升级为「启动不得有任何外部请求」——
+   * index.html 里的 Google Fonts preconnect / 样式表 / noscript 兜底已全部删除，
+   * 改成纯本地字体栈。所以这里保留**同一条安全意图**，但断言改成更严的形式：
+   * 「不存在任何远程样式表」而不是「远程样式表必须异步」。
+   * 视觉/首屏绘制那两条断言（本地字体栈、内联绘制）原样保留。
+   */
+  it('不存在任何远程样式表（启动零外部请求）', () => {
     const blocking = withoutNoscript(indexHtml)
     const remoteStylesheets = blocking.match(/<link\b[^>]*href="https?:\/\/[^"]*"[^>]*>/gi) ?? []
     const fontLinks = remoteStylesheets.filter((tag) => /rel="stylesheet"/i.test(tag))
-    expect(fontLinks.length).toBeGreaterThan(0)
-    for (const tag of fontLinks) {
-      expect(tag, `远程样式表会渲染阻塞，国内丢包时连 #splash 都画不出来: ${tag}`).toMatch(
-        /media="print"/,
-      )
-      expect(tag).toMatch(/onload="this\.media\s*=\s*'all'"/)
-    }
+    expect(fontLinks, `index.html 不得再引用远程样式表：${fontLinks.join(' | ')}`).toEqual([])
   })
 
-  it('有 <noscript> 兜底（禁用 JS 时字体仍然加载）', () => {
-    expect(stripComments(indexHtml)).toMatch(
-      /<noscript\b[^>]*>[\s\S]*fonts\.googleapis\.com[\s\S]*<\/noscript>/i,
-    )
+  it('没有 <noscript> 外链兜底（没有远程字体，也就不需要兜底）', () => {
+    const noscriptBlocks = stripComments(indexHtml).match(/<noscript\b[^>]*>[\s\S]*?<\/noscript>/gi) ?? []
+    expect(noscriptBlocks.length).toBe(0)
+    expect(indexHtml).not.toMatch(/googleapis|gstatic/i)
   })
 
   it('#splash 的字体栈以本地系统字体开头，不依赖远程 Noto Serif SC', () => {

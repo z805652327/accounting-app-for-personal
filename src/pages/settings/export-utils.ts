@@ -121,3 +121,72 @@ export function shareResultToast(shared: boolean, savedLabel: string, filename: 
   return `已保存到${savedLabel}: ${filename}（可通过系统分享另存）`
 }
 
+// ---------------------------------------------------------------------------
+// 全量备份快照（导出 = 导入的镜像；两侧共用这一个函数，避免格式漂移）
+// ---------------------------------------------------------------------------
+
+/** 备份里各段的名字（导入端按这些键读取）。 */
+export interface BackupSnapshot {
+  format: string
+  version: number
+  exportedAt: string
+  subjects: any[]
+  accounts: any[]
+  transactions: any[]
+  journalEntries: any[]
+  amortizationSchedules: any[]
+  depreciationConfigs: any[]
+  /** 分拆明细（transaction_id → transactions.id） */
+  splitTransactions: any[]
+  /** 标签定义（name UNIQUE） */
+  tags: any[]
+  /** 交易-标签关联 */
+  transactionTags: any[]
+  /** 投资批次（v3：含可空 transaction_id） */
+  investmentLots: any[]
+  /** 定期记账规则（FK → subjects + accounts） */
+  recurringRules: any[]
+  /** 待处理事项（reference_id 是软引用） */
+  pendingItems: any[]
+  budgets: any[]
+  budgetThresholds: any[]
+  userIndicators: any[]
+  savedReports: any[]
+}
+
+/** 备份格式版本：新增段都是**可选**的，所以仍是 2（旧导入端会忽略未知键）。 */
+export const BACKUP_FORMAT = 'finbook-backup'
+export const BACKUP_VERSION = 2
+
+/**
+ * 生成全量备份快照。
+ * 导出页与测试共用：「导出 JSON → 清库 → 导入」的闭环必须走同一段 SQL，
+ * 否则导入端永远只能看到手工构造的样本。
+ */
+export async function buildBackupSnapshot(db: {
+  query<T = any>(sql: string, params?: any[]): Promise<T[]>
+}): Promise<BackupSnapshot> {
+  const q = <T = any>(sql: string) => db.query<T>(sql)
+  return {
+    format: BACKUP_FORMAT,
+    version: BACKUP_VERSION,
+    exportedAt: new Date().toISOString(),
+    subjects: await q('SELECT * FROM accounting_subjects'),
+    accounts: await q('SELECT * FROM accounts'),
+    transactions: await q('SELECT * FROM transactions WHERE is_deleted = 0 ORDER BY tx_date'),
+    journalEntries: await q('SELECT * FROM journal_entries ORDER BY entry_date'),
+    amortizationSchedules: await q('SELECT * FROM amortization_schedules'),
+    depreciationConfigs: await q('SELECT * FROM depreciation_configs'),
+    splitTransactions: await q('SELECT * FROM split_transactions ORDER BY transaction_id, sort_order'),
+    tags: await q('SELECT * FROM tags ORDER BY id'),
+    transactionTags: await q('SELECT * FROM transaction_tags ORDER BY transaction_id, tag_id'),
+    investmentLots: await q('SELECT * FROM investment_lots ORDER BY id'),
+    recurringRules: await q('SELECT * FROM recurring_rules ORDER BY id'),
+    pendingItems: await q('SELECT * FROM pending_items ORDER BY id'),
+    budgets: await q('SELECT * FROM budget_overall'),
+    budgetThresholds: await q('SELECT * FROM budget_thresholds'),
+    userIndicators: await q('SELECT * FROM user_indicators'),
+    savedReports: await q('SELECT * FROM saved_reports'),
+  }
+}
+

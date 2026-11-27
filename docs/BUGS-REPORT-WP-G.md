@@ -454,3 +454,102 @@ $ npx tsc --noEmit   → exit 0（0 error）
 $ npx vitest run     → Test Files 52 passed (52) / Tests 786 passed (786)
 $ npx vitest run src/__tests__/WG-elementplus-ondemand.test.ts → 13 passed
 ```
+
+---
+
+## 9. 第五轮：DDL 宽限窗取值 + BF-11 可靠性测试的可测化
+
+### 9.1 DDL 宽限窗 60s → 180s（实测取值，主进程常量，无 IPC 面）
+
+本机实测（真 sql.js + 真文件落盘，取 5 次均值）：
+
+| 库规模 | 单次 `export()` | 单次写文件 + rename | 单次落盘合计 | bootstrap 约 250 次落盘 | 重开库 |
+|---|---|---|---|---|---|
+| 20 万笔 / 13.5 MB | 3.8 ms | 10.1 ms | **13.9 ms** | **≈ 3.5 s** | 10.4 ms |
+| 50 万笔 / 34 MB | 7.4 ms | 31.8 ms | **39.2 ms** | **≈ 9.8 s** | 27.6 ms |
+
+结论与取值依据：
+- 正常首屏 1~4 s 就会收到 `db-bootstrap-complete`，窗口**立刻关闭**——180 s 这条只是「渲染端一直不发信号」时的兜底，不是正常路径的等待时间；
+- 取 180 s 是为了扛 Windows 上的 10x 抖动：账本默认在 `Documents\个人账本\`，OneDrive 同步 + 杀软对每次 rename 扫描 + 冷盘，都可能把 3.5 s 放大到 35 s 量级；180 s 在「50 万笔 + 最坏抖动」下仍有约 2x 余量；
+- **安全代价接近零**：窗口内也只放行「形状 + 表名」白名单里的 DDL（`DROP TABLE tags` / `DROP TABLE transactions` 依然被拒），而且窗口没有任何 IPC 面可以改。
+- 落地：`build/electron-main.cjs` 里 `const DDL_WINDOW_MS = 180_000` → `createGuard({ enforce: true, ddlWindowMs: DDL_WINDOW_MS })`；`src/__tests__/WG2-csp-capacitor.test.ts` 断言该常量 ≥120 s、真的传给守卫、且 preload 里没有任何 `ddlWindow/reopen` 字样（IPC 通道白名单也逐条钉死）。
+
+### 9.2 BF-11 落地抽成 `build/db-io.cjs`，让测试不依赖 electron
+
+原来的 BF-11 测试直接 `require('build/electron-main.cjs')`（用 stub 顶掉 electron），全量并行跑时会慢到超时，且不适合放进默认套件（CI 无显示环境）。现在：
+
+- 新增 `build/db-io.cjs`（**纯文件/纯函数**，不 require electron）：
+  - `createLock()`——promise 串行队列（原先内联在主进程里的 `withDbLock`）；
+  - `createDbIo({ dbPath }).writeAtomic(bytes)`——写 `.tmp` → `renameSync` 原子替换；
+  - `createDbIo({ dbPath }).loadBytes()`——文件不存在或 0 字节都返回 `null`（当全新库，绝不用空库覆盖老库）。
+- `build/electron-main.cjs` 改为 require 它：`withDbLock = createLock()`、`dbIo().loadBytes()` / `dbIo().writeAtomic(data)`；**PRAGMA 重设顺序不变**（仍是 `db.export()` → `applyPragmas(db)` → 落盘），既有断言全部保留。
+- 测试拆成两层（`src/__tests__/WG2-db-concurrency.test.ts`）：
+  - **默认套件（6 条，~0.7 s，无 electron、无显示环境）**：① 非原子写会让读者拿到 0 表空库（改前能坏）；② `writeAtomic` 写 `.tmp` 期间读者只看到完整旧库、rename 后是完整新库、无 `.tmp` 残留；③ `createLock` 下 30 次并发 read-modify-write 一行不丢；③b 并发「重读文件（= activate 重走 init）+ 落盘」之后 40 行一条不少；④ 0 字节文件判定。
+  - **端到端（默认 skip，`FINBOOK_ELECTRON_E2E=1` 才跑）**：真加载 `build/electron-main.cjs`（electron 用 stub 顶掉，**不起真进程、不需要显示**），3 次 `createWindow` + 200 次并发写入后校验文件行数与 `.tmp` 残留；显式 30 s 超时。这样它不会与 Lead 的 CDP 桌面端验收互相干扰，也不会在 CI 上因无显示环境挂掉。
+
+### 9.3 稳定性证据（干净环境全量）
+
+```text
+run #1  npx vitest run  → Test Files 72 passed (72) / Tests 1025 passed | 1 skipped  exit 0
+run #2  npx vitest run  → 2 failed（仅 src/__tests__/WI-import-relations.test.ts）
+        ← 该文件 mtime 03:34:48、src/pages/settings/import-pipeline.ts mtime 03:35:03，
+          正落在我这一轮运行的窗口内（并行 agent 正在写），不是稳定失败
+run #3  npx vitest run  → Test Files 72 passed (72) / Tests 1031 passed | 1 skipped  exit 0
+npx tsc --noEmit        → exit 0（0 error）
+```
+
+---
+
+## 10. 第六轮（最终构建）：sql.js 钉到默认构建 —— **并纠正我上一轮的 45 KB 误判**
+
+### 10.1 改了什么
+
+`vite.config.ts` 的 `resolve.alias` 由对象改成数组（正则 find 只能这么写），加一条钉死项：
+
+```ts
+alias: [
+  { find: /^sql\.js$/, replacement: resolve(__dirname, 'node_modules/sql.js/dist/sql-wasm.js') },
+  { find: '@dcloudio/uni-app', replacement: resolve(__dirname, 'src/uni-shim.ts') },
+  { find: '@', replacement: resolve(__dirname, 'src') },
+],
+```
+
+`package.json` 未改；`build/electron-main.cjs` 的 `locateFile` **不需要改**（主进程 `require('sql.js')` 走 Node 的 `default` 条件，本来就 resolve 到 `dist/sql-wasm.js`、请求 `sql-wasm.wasm`）。
+
+### 10.2 纠正：不存在「45 KB 重复运行时」，也不省体积
+
+上一轮我报「产物里 sql.js 被打包了两份、约 45 KB 重复」，依据是产物里 `sqlite3_open` 出现 2 次。**这个推断是错的**：单个 sql.js 构建内部 `sqlite3_open` 本来就会出现 **2 次**（实测 `sql-wasm.js` = 2、`sql-wasm-browser.js` = 2）。旧包一直是**一份**运行时。
+
+| | 旧（browser 构建） | 新（default 构建） | 变化 |
+|---|---|---|---|
+| 入口 JS | 233,888 B（gzip 81,478） | **235,882 B（gzip 82,058）** | **+1,994 B** |
+| 入口 CSS | 21,309 B（gzip 5,100） | 21,309 B（gzip 5,100） | 0（同名同哈希） |
+| 构建体积 | `sql-wasm-browser.js` 45,001 B | `sql-wasm.js` 46,406 B | +1,405 B |
+
+也就是说：这次改动**不省字节，反而 +约 2 KB**。它换来的只有一件事——包里那份运行时与主进程 Node 侧一致，且不再存在「会去请求 `sql-wasm-browser.wasm`」的死分支（那个文件在 dist 里不存在，静态服务器会回 index.html 造成 200+text/html 的假成功）。既然收益是"消掉一条脆弱分支"而不是"省 45 KB"，要不要保留应以这个为准（Lead 已确认保留）。
+
+### 10.3 为什么旧版其实没炸
+
+`src/database/sqlite-h5.ts` 的 `locateFile` 已经把任何 `*.wasm` 归一成常量 `'sql-wasm.wasm'`（最终产物里能看到 `const tE="sql-wasm.wasm"; function vu(e){return /\.wasm$/i.test(e)?tE:e}`），所以运行时请求的一直是真实存在的文件。本别名让这件事不再依赖那个归一化器。
+
+### 10.4 最终构建实证（`dist` 已冻结在 2026-11-28 03:41:41）
+
+```text
+npx vite build                  → exit 0，墙钟 7.53s
+入口 JS  index-B5QtZJZA.js      235,882 B  raw ｜ 82,058 B gzip
+入口 CSS index-BldicGJu.css      21,309 B  raw ｜  5,100 B gzip
+dist/assets/*.js：sql-wasm-browser.wasm = 0 次 ｜ sqlite3_open = 2 次（= 单个构建的指纹）
+                     sql-wasm.wasm = 3 次（2 次来自 sql.js + 1 次来自我们自己的归一化常量）
+dist 内 .wasm：只有 sql-wasm.wasm，659,730 B
+真浏览器（vite preview + Chromium，未起 electron）：
+  performance.getEntriesByType('resource') 里 wasm 只有 1 条 → sql-wasm.wasm（transfer 660,030 B）
+  没有任何请求 sql-wasm-browser.wasm；fetch('sql-wasm.wasm') → 200 application/wasm 659,730 B
+  localStorage 出现 accounting_db_accounting_app；#splash 已移除；首页正常渲染；控制台除 favicon 404 无错误
+npx cap sync android            → exit 0；android assets/index.html 与 dist/index.html 同哈希
+                                  （73623E0EE0BE775AF28071E0EE564E5CAD0963106E7E2BA6B032810D2C3D0FFA）
+npx tsc --noEmit                → exit 0
+npx vitest run                  → Test Files 73 passed (73) / Tests 1042 passed | 1 skipped  exit 0
+                                  （唯一 skip = WG2 的真主进程 e2e 门；WG3 产物层 5 条此时真跑且全绿）
+```
+
+APK 不可用（本机缺 JDK 21 + Android SDK `platforms;android-36`/`build-tools;36.0.0`），只能由 CI 产出。

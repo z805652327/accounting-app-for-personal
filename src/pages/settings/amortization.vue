@@ -16,12 +16,22 @@
     <el-button type="primary" class="fab" @click="showAdd">+ 新增摊销</el-button>
 
     <el-dialog v-model="showAddPopup" title="新增摊销计划" width="400px" :close-on-click-modal="false">
-      <el-form label-width="80px" size="default">
-        <el-form-item label="关联交易">
-          <el-input v-model="form.transactionId" type="number" placeholder="关联的交易ID（选填）" />
+      <el-form label-width="86px" size="default">
+        <el-form-item label="来源交易">
+          <el-input
+            v-model="form.transactionLabel"
+            readonly
+            placeholder="点击选择（必选）"
+            @focus="pickTransaction"
+          />
         </el-form-item>
-        <el-form-item label="科目">
-          <el-input v-model="form.subjectName" readonly placeholder="点击选择科目" @focus="pickSubject" />
+        <el-form-item label="归集账户">
+          <el-input
+            v-model="form.accountLabel"
+            readonly
+            placeholder="点击选择账户（可选）"
+            @focus="pickAccount"
+          />
         </el-form-item>
         <el-form-item label="总金额">
           <el-input v-model="form.totalAmount" type="number" placeholder="摊销总金额" />
@@ -30,10 +40,10 @@
           <el-input v-model="form.periods" type="number" placeholder="摊销期数" />
         </el-form-item>
         <el-form-item label="每期金额">
-          <el-input v-model="form.amountPerPeriod" type="number" placeholder="自动计算=总额÷期数" />
+          <el-input v-model="form.amountPerPeriod" type="number" placeholder="留空=总额÷期数" />
         </el-form-item>
         <el-form-item label="开始日期">
-          <el-input v-model="form.startDate" placeholder="YYYY-MM" />
+          <el-input v-model="form.startDate" placeholder="YYYY-MM-DD（留空=今天）" />
         </el-form-item>
       </el-form>
       <template #footer>
@@ -46,16 +56,20 @@
 
 <script setup lang="ts">
 import { ref } from 'vue'
-import {  onShow  } from '@/uni-shim'
+import { onShow } from '@/uni-shim'
 import { getDatabase } from '@/database/factory'
 import { AmortizationService } from '@/services/amortization.service'
-import { useSubjectStore } from '@/stores/subjects'
+import { TransactionRepository } from '@/repositories/transaction-repo'
+import { useAccountStore } from '@/stores/accounts'
 import type { AmortizationSchedule } from '@/types'
 
-const subjectStore = useSubjectStore()
+const accountStore = useAccountStore()
 const list = ref<AmortizationSchedule[]>([])
 const showAddPopup = ref(false)
 const form = ref<any>({})
+
+/** 候选来源交易（摊销计划必须挂在一笔真实交易上：transaction_id 是 NOT NULL + FK） */
+const txOptions = ref<{ id: number; label: string }[]>([])
 
 async function load() {
   const db = await getDatabase()
@@ -63,49 +77,92 @@ async function load() {
   list.value = await svc.findAll()
 }
 
-function pickSubject() {
-  const items = subjectStore.subjects
-    .filter(s => s.level === 2)
-    .map(s => ({ label: `${s.code} ${s.name}`, value: s.id }))
+async function loadTxOptions() {
+  const db = await getDatabase()
+  const repo = new TransactionRepository(db)
+  const rows = await repo.findDetails({ limit: 80 })
+  txOptions.value = rows.map(t => ({
+    id: t.id,
+    label: `#${t.id} ${t.txDate} ¥${Number(t.amount).toFixed(2)} ${t.subjectName || ''}`.trim(),
+  }))
+}
+
+function pickTransaction() {
+  if (txOptions.value.length === 0) {
+    uni.showToast({ title: '暂无可选交易，请先记一笔预付/待摊支出', icon: 'none' })
+    return
+  }
+  uni.showActionSheet({
+    itemList: txOptions.value.map(t => t.label),
+    success: (res) => {
+      if (res.tapIndex >= 0) {
+        const item = txOptions.value[res.tapIndex]
+        form.value.transactionId = item.id
+        form.value.transactionLabel = item.label
+      }
+    },
+  })
+}
+
+/** 归集账户必须是 accounts.id —— 以前这里选的是「科目」，写进去必炸外键/串账户 */
+function pickAccount() {
+  const items = accountStore.accounts.map(a => ({ label: a.name, value: a.id }))
+  if (items.length === 0) {
+    uni.showToast({ title: '暂无账户，请先在账户页添加', icon: 'none' })
+    return
+  }
   uni.showActionSheet({
     itemList: items.map(i => i.label),
     success: (res) => {
       if (res.tapIndex >= 0) {
         const item = items[res.tapIndex]
         form.value.l3SubjectId = item.value
-        form.value.subjectName = item.label
+        form.value.accountLabel = item.label
       }
-    }
+    },
   })
 }
 
 function showAdd() {
-  form.value = { transactionId: '', l3SubjectId: 0, subjectName: '', totalAmount: '', periods: '', amountPerPeriod: '', startDate: '' }
+  form.value = {
+    transactionId: 0, transactionLabel: '',
+    l3SubjectId: 0, accountLabel: '',
+    totalAmount: '', periods: '', amountPerPeriod: '', startDate: '',
+  }
   showAddPopup.value = true
+  loadTxOptions()
 }
 
 async function doAdd() {
-  if (!form.value.totalAmount || !form.value.periods) {
-    uni.showToast({ title: '请填写总金额和期数' }); return
-  }
   const db = await getDatabase()
   const svc = new AmortizationService(db)
-  const periods = Number(form.value.periods)
   const total = Number(form.value.totalAmount)
-  await svc.create({
-    transactionId: form.value.transactionId ? Number(form.value.transactionId) : undefined,
-    l3SubjectId: form.value.l3SubjectId || 0,
-    totalAmount: total,
-    periods,
-    amountPerPeriod: Number(form.value.amountPerPeriod) || Math.round(total / periods * 100) / 100,
-    startDate: form.value.startDate || new Date().toISOString().slice(0, 7),
-  })
+  const periods = Number(form.value.periods)
+  const perPeriod = form.value.amountPerPeriod === '' || form.value.amountPerPeriod === undefined
+    ? null
+    : Number(form.value.amountPerPeriod)
+
+  try {
+    // 校验全部落在 service 层（页面只负责收集输入 + 展示可读错误）
+    await svc.create({
+      transactionId: Number(form.value.transactionId) || 0,
+      l3SubjectId: Number(form.value.l3SubjectId) || null,
+      totalAmount: total,
+      periods,
+      amountPerPeriod: perPeriod,
+      startDate: form.value.startDate || '',
+    })
+  } catch (e) {
+    uni.showToast({ title: (e as Error).message || '创建失败', icon: 'none', duration: 3000 })
+    return
+  }
+
   showAddPopup.value = false
   await load()
   uni.showToast({ title: '创建成功' })
 }
 
-onShow(() => { subjectStore.load(); load() })
+onShow(() => { accountStore.load(); load() })
 </script>
 
 <style lang="scss" scoped>

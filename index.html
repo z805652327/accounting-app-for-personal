@@ -5,20 +5,11 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
     <meta name="theme-color" content="#F2EFE9" />
     <title>FinBook · 个人账本</title>
-    <!-- BF-05: 远程字体异步加载。原先的 <link rel="stylesheet"> 是渲染阻塞样式表，
-         国内丢包时 TCP 超时会让 #splash 都画不出来（白屏 10s+）。
-         media="print" → 浏览器不拿它阻塞渲染；onload 落地后切回 all 生效。
-         <noscript> 兜底；App 内也无需该字体即可正常排版（见 #splash 的本地字体栈）。 -->
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link
-      rel="stylesheet"
-      href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Noto+Serif+SC:wght@400;600;700&display=swap"
-      media="print"
-      onload="this.media='all'">
-    <noscript>
-      <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Noto+Serif+SC:wght@400;600;700&display=swap">
-    </noscript>
+    <!-- 首屏不加载任何远程字体 / 外部样式表：原先这里放着 Google Fonts 的预连接与样式表，
+         等于每次启动都向第三方外发一次请求（隐私泄露），且国内丢包时首屏被拖慢。
+         现在全部走本地字体栈：app-theme.css 里的 'Noto Serif SC' / 'DM Mono' 会回退到
+         系统 serif / monospace（字号、字重、行高、间距都没改，只是字形换成本地字体）。
+         本文件内联样式也不得出现任何 http(s) 外链 —— 回归锁见 src/__tests__/WI2-web-no-external.test.ts。 -->
     <style>
       /* Splash screen — shown instantly while JS/WASM loads */
       #splash {
@@ -27,7 +18,8 @@
         background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 256 256' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.75' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.022'/%3E%3C/svg%3E");
         display: flex; flex-direction: column;
         align-items: center; justify-content: center;
-        /* BF-05: 主字体栈全部本地化，首屏绝不等待远程字体（Noto Serif SC 仅作为本地已有字体兜底） */
+        /* 本地字体栈：首屏绝不等待任何远程字体。Noto Serif SC 只在设备上真的装了才用，
+           没装就落到 Songti SC / 系统 serif。 */
         font-family: -apple-system, 'PingFang SC', 'Microsoft YaHei', 'Songti SC', 'Noto Serif SC', serif;
         transition: opacity 0.3s ease;
       }

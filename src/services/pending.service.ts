@@ -25,6 +25,26 @@ const itemKey = (itemType: string, referenceId: number, dueDate: string) =>
 export interface ExecuteAllResult {
   executed: number
   failed: { item: PendingItem; error: string }[]
+  /** true = 整批已回滚（原子模式下中途失败），此时 executed 必然是 0 */
+  rolledBack?: boolean
+}
+
+type TxAware = IDatabase & { inTransaction?: boolean }
+
+/**
+ * 事务嵌套不可用：sql.js 上再 BEGIN 会抛
+ * `cannot start a transaction within a transaction`。
+ *
+ * h5 / capacitor / app / electron 都实现了 `inTransaction`（由 txDepth 驱动），
+ * 内层服务（dep / amor / rec 的 `withTransaction`）靠它降级；
+ * 但测试替身 `TestDatabase` 既没有这个标记、`transaction()` 也没有嵌套守卫，
+ * 所以这里临时补一个只读标记，让整条调用链在同一事务里"降级执行"而不是再 BEGIN。
+ * 真实端 `'inTransaction' in db === true`，直接返回 noop，不碰对象。
+ */
+function markInTransaction(db: TxAware): () => void {
+  if ('inTransaction' in db) return () => {}
+  Object.defineProperty(db, 'inTransaction', { configurable: true, get: () => true })
+  return () => { delete db.inTransaction }
 }
 
 export class PendingService {
@@ -38,34 +58,56 @@ export class PendingService {
     this.recService = new RecurringService(db)
   }
 
-  /** 生成全部待办（折旧 / 摊销 / 定期），保留已执行与已忽略的记录 */
-  async generateAll(): Promise<PendingItem[]> {
-    // 只清理「尚未处理」的待办，已执行(1)/已忽略(-1)的行保留下来作为去重依据
-    await this.db.execute('DELETE FROM pending_items WHERE is_done = ?', [DONE_PENDING])
+  /**
+   * 单事务包装：外层已开事务时降级为裸执行（并并入外层）。
+   * 一次批量操作只允许一次 BEGIN / COMMIT —— 否则 N 条待办就是 N 次落盘。
+   */
+  private async inOneTransaction<T>(fn: () => Promise<T>): Promise<T> {
+    const db = this.db as TxAware
+    if (db.inTransaction === true) return fn()
 
-    const handled = await this.db.query<{ itemType: string; referenceId: number; dueDate: string }>(
-      `SELECT item_type as itemType, reference_id as referenceId, due_date as dueDate
-       FROM pending_items WHERE is_done <> ?`,
-      [DONE_PENDING]
-    )
-    const skip = new Set(handled.map(h => itemKey(h.itemType, h.referenceId, h.dueDate)))
-
-    const depItems = await this.depService.generatePendingItems()
-    const amorItems = await this.amorService.generatePendingItems()
-    const recItems = await this.recService.generatePendingItems()
-
-    for (const item of [...depItems, ...amorItems, ...recItems]) {
-      const key = itemKey(item.itemType, item.referenceId, item.dueDate)
-      if (skip.has(key)) continue
-      skip.add(key)
-
-      await this.db.insert(
-        `INSERT INTO pending_items (item_type, reference_id, description, amount, due_date, is_done)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-        [item.itemType, item.referenceId, item.description, item.amount,
-         localDateString(item.dueDate), DONE_PENDING]
-      )
+    const unmark = markInTransaction(db)
+    try {
+      return await this.db.transaction(fn)
+    } finally {
+      unmark()
     }
+  }
+
+  /**
+   * 生成全部待办（折旧 / 摊销 / 定期），保留已执行与已忽略的记录。
+   * 清空 + 去重查询 + 全部 INSERT + 回读 收敛在**一个事务**里：
+   * 中途失败不会留下"删掉了但没重建"的空列表。
+   */
+  async generateAll(): Promise<PendingItem[]> {
+    await this.inOneTransaction(async () => {
+      // 只清理「尚未处理」的待办，已执行(1)/已忽略(-1)的行保留下来作为去重依据
+      await this.db.execute('DELETE FROM pending_items WHERE is_done = ?', [DONE_PENDING])
+
+      const handled = await this.db.query<{ itemType: string; referenceId: number; dueDate: string }>(
+        `SELECT item_type as itemType, reference_id as referenceId, due_date as dueDate
+         FROM pending_items WHERE is_done <> ?`,
+        [DONE_PENDING]
+      )
+      const skip = new Set(handled.map(h => itemKey(h.itemType, h.referenceId, h.dueDate)))
+
+      const depItems = await this.depService.generatePendingItems()
+      const amorItems = await this.amorService.generatePendingItems()
+      const recItems = await this.recService.generatePendingItems()
+
+      for (const item of [...depItems, ...amorItems, ...recItems]) {
+        const key = itemKey(item.itemType, item.referenceId, item.dueDate)
+        if (skip.has(key)) continue
+        skip.add(key)
+
+        await this.db.insert(
+          `INSERT INTO pending_items (item_type, reference_id, description, amount, due_date, is_done)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+          [item.itemType, item.referenceId, item.description, item.amount,
+           localDateString(item.dueDate), DONE_PENDING]
+        )
+      }
+    })
 
     return this.getAll()
   }
@@ -112,17 +154,74 @@ export class PendingService {
     )
   }
 
-  /** 逐条执行；单条失败不阻断其余（返回失败的明细，方便上报而不是静默吞掉） */
+  /**
+   * 批量确认执行（页面「确认执行」走这里）：**原子**语义。
+   *
+   * - 整批一个事务：20 条待办只产生 1 次落盘，而不是每条 1 次；
+   * - 中途任意一条抛错 → 整批回滚，`executed` 归零、`rolledBack = true`，
+   *   不会出现"前 7 条已入账、第 8 条失败"的半截状态。
+   *
+   * 注意与 `executeAll()` 的区别：后者是 fail-soft（单条失败不阻断其余），
+   * 供"启动时顺手处理"这种无人工介入的场景使用。
+   */
+  async executeBatch(items: PendingItem[]): Promise<ExecuteAllResult> {
+    const result: ExecuteAllResult = { executed: 0, failed: [], rolledBack: false }
+    if (!items || items.length === 0) return result
+
+    let current: PendingItem | null = null
+    try {
+      await this.inOneTransaction(async () => {
+        for (const item of items) {
+          current = item
+          await this.execute(item)
+          result.executed++
+        }
+      })
+      return result
+    } catch (e: any) {
+      // 事务已回滚 —— 把计数清零，否则调用方会以为落了几条
+      result.executed = 0
+      result.rolledBack = true
+      result.failed.push({ item: current ?? items[0], error: e?.message || String(e) })
+      return result
+    }
+  }
+
+  /**
+   * 逐条执行全部待办；**单条失败不阻断其余**（fail-soft，返回失败明细而不是静默吞掉）。
+   *
+   * 性能：整批仍然只有一次 BEGIN/COMMIT（1 次落盘），单条失败用 SAVEPOINT
+   * 局部回滚，所以既不会把好的一条拖下水，也不会每条待办各落一次盘。
+   */
   async executeAll(): Promise<ExecuteAllResult> {
     const items = await this.getAll()
-    const result: ExecuteAllResult = { executed: 0, failed: [] }
-    for (const item of items) {
-      try {
-        await this.execute(item)
-        result.executed++
-      } catch (e: any) {
-        result.failed.push({ item, error: e?.message || String(e) })
-      }
+    const result: ExecuteAllResult = { executed: 0, failed: [], rolledBack: false }
+    if (items.length === 0) return result
+
+    let current: PendingItem | null = null
+    try {
+      await this.inOneTransaction(async () => {
+        for (const item of items) {
+          current = item
+          const savepoint = `pending_item_${item.id}`
+          await this.db.execute(`SAVEPOINT ${savepoint}`)
+          try {
+            await this.execute(item)
+            await this.db.execute(`RELEASE ${savepoint}`)
+            result.executed++
+          } catch (e: any) {
+            // 只回滚这一条，前面的成功项留在事务里
+            await this.db.execute(`ROLLBACK TO ${savepoint}`)
+            await this.db.execute(`RELEASE ${savepoint}`)
+            result.failed.push({ item, error: e?.message || String(e) })
+          }
+        }
+      })
+    } catch (e: any) {
+      // 事务级失败（BEGIN/COMMIT/SAVEPOINT 本身出错）：整批已经没落盘
+      result.executed = 0
+      result.rolledBack = true
+      result.failed.push({ item: current ?? items[0], error: e?.message || String(e) })
     }
     return result
   }

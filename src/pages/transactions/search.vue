@@ -19,7 +19,11 @@
     </div>
 
     <div class="section">
-      <div class="section-title" v-if="results.length">共 {{ results.length }} 条结果<span v-if="activeTxType">（{{ txTypeLabel(activeTxType) }}）</span><span v-if="results.length >= 500">（已达 500 条上限，请追加筛选条件）</span></div>
+      <div class="section-title" v-if="searched">
+        共 {{ total }} 条结果<span v-if="activeTxType">（{{ txTypeLabel(activeTxType) }}）</span>
+        <span v-if="results.length > 0 && results.length < total">（已显示 {{ results.length }} 条）</span>
+      </div>
+      <div v-if="searching" class="loading">搜索中...</div>
       <div v-for="tx in results" :key="tx.id" class="tx-item" @click="viewTx(tx)">
         <div class="tx-left">
           <span class="tx-subject">{{ tx.subjectName }}</span>
@@ -29,7 +33,12 @@
           {{ isOutTx(tx) ? '-' : '+' }}¥{{ Math.abs(tx.amount).toFixed(2) }}
         </span>
       </div>
-      <div v-if="results.length === 0 && searched" class="empty">无匹配结果</div>
+      <div v-if="hasMore" class="load-more">
+        <el-button size="small" :loading="loadingMore" @click="loadMore">
+          加载更多（还有 {{ total - results.length }} 条）
+        </el-button>
+      </div>
+      <div v-if="results.length === 0 && searched && !searching" class="empty">无匹配结果</div>
     </div>
   </div>
 </template>
@@ -37,18 +46,41 @@
 <script setup lang="ts">
 import { ref, reactive } from 'vue'
 import { onLoad, onShow } from '@/uni-shim'
+import { getDatabase } from '@/database/factory'
+import { TransactionRepository } from '@/repositories/transaction-repo'
 import { useSubjectStore } from '@/stores/subjects'
 import { useAccountStore } from '@/stores/accounts'
 import { useTransactionStore } from '@/stores/transactions'
-import { buildSearchQuery, parseTxTypeParam, txTypeLabel } from './search-filters'
+import { buildSearchQuery, parseTxTypeParam, txTypeLabel, type SearchQuery } from './search-filters'
 import type { TransactionDetail } from '@/repositories/transaction-repo'
+
+/** 每页条数：搜索页原先不传 limit，1 万笔会一次性铺 5 万个 DOM 节点（审查 D 的 P0） */
+const PAGE_SIZE = 50
+
+/** 带分页的查询参数（limit/offset 同时放进 query，老 store 靠展开 filters 也能分页） */
+type SearchQueryWithPage = SearchQuery & { limit?: number; offset?: number }
+
+/**
+ * store 的分页契约：`search(filters, page?)` 由 wp-b-repos 并行改成透传。
+ * 这里按新契约声明类型——参数更少的函数可以赋给参数更多的函数类型，
+ * 所以老签名（`search(filters)`）与新签名都能通过类型检查。
+ */
+type StoreSearchFn = (
+  filters: SearchQueryWithPage,
+  page?: { limit?: number; offset?: number }
+) => Promise<TransactionDetail[]>
 
 const subjectStore = useSubjectStore()
 const accountStore = useAccountStore()
 const txStore = useTransactionStore()
+const searchTx = txStore.search as StoreSearchFn
 
 const searched = ref(false)
+const searching = ref(false)
+const loadingMore = ref(false)
 const results = ref<TransactionDetail[]>([])
+const total = ref(0)
+const hasMore = ref(false)
 /** 首页传进来的 `?type=`（income/expense/…），非法值保持 null */
 const activeTxType = ref<string | null>(null)
 
@@ -94,9 +126,47 @@ function pickAccount() {
   }})
 }
 
+/** 命中总条数（只 COUNT，不取行）——用于「共 N 条」与「加载更多」的余量提示 */
+async function countMatches(query: SearchQuery): Promise<number> {
+  try {
+    const db = await getDatabase()
+    return await new TransactionRepository(db).countDetails(query)
+  } catch {
+    return 0
+  }
+}
+
 async function doSearch() {
   searched.value = true
-  results.value = await txStore.search(buildSearchQuery(filters, activeTxType.value))
+  searching.value = true
+  try {
+    total.value = await countMatches(buildSearchQuery(filters, activeTxType.value))
+    // 首屏：沿用既有的一参数调用形态；无论 store 回多少行，这里只铺第一页
+    const rows = await txStore.search(buildSearchQuery(filters, activeTxType.value))
+    results.value = rows.slice(0, PAGE_SIZE)
+    hasMore.value = results.value.length < total.value && rows.length > 0
+  } finally {
+    searching.value = false
+  }
+}
+
+/** 追加下一页（offset 翻页，仓库侧默认 50 条一页） */
+async function loadMore() {
+  if (loadingMore.value || !hasMore.value) return
+  loadingMore.value = true
+  try {
+    const offset = results.value.length
+    const query: SearchQueryWithPage = {
+      ...buildSearchQuery(filters, activeTxType.value),
+      limit: PAGE_SIZE,
+      offset,
+    }
+    const next = await searchTx(query, { limit: PAGE_SIZE, offset })
+    if (next.length > 0) results.value = [...results.value, ...next]
+    hasMore.value = results.value.length < total.value && next.length > 0
+  } finally {
+    loadingMore.value = false
+  }
 }
 
 /** 清掉 URL 带来的类型筛选，回到全部类型 */
@@ -154,4 +224,6 @@ onShow(() => {
 .red { color: #C44536; }
 .green { color: #2D7D7A; }
 .empty { text-align: center; color: #9E9790; padding: 30px; font-size: 14px; }
+.loading { text-align: center; color: #9E9790; padding: 16px; font-size: 13px; }
+.load-more { text-align: center; padding: 10px 0 4px; }
 </style>

@@ -1,10 +1,38 @@
 import initSqlJs from 'sql.js'
 import type { IDatabase } from './index'
+import { camelKeys } from './sqlite-app'
 
 type SqlJsDatabase = any
 
 const STORAGE_KEY_PREFIX = 'accounting_db_'
 const SNAPSHOT_PREFIX = 'b64:'
+
+/**
+ * 合批窗口（ms）。REVIEW-D §P0：原来合批窗口只有一个微任务，等于「每次写都整库落盘」——
+ * 5000 笔库上单条写 = 42.20ms，20000 笔 = 157.23ms。改成 250ms 时间窗后，
+ * 一次交互（记一笔账 + N 个 tag + 分录 + 副作用）最多落盘一次。
+ *
+ * **安全边界不因合批而推迟**：
+ *   - `transaction()` 退出时 `flushNow()` 同步落盘 → 「await 返回 ⇒ 已落盘」仍然成立；
+ *   - `beforeunload` / `pagehide` / `visibilitychange(hidden)` 同步兜底；
+ *   - 落盘失败照样派发 `finbook:save-failed`（App.vue 的横幅依赖它）。
+ */
+const SAVE_WINDOW_MS = 250
+
+/**
+ * 唯一一份 wasm（`public/sql-wasm.wasm`）。REVIEW-D §P2：`public/` 原来塞了 4 份，
+ * 产物白背 2.1MB。实测 `sql-wasm.wasm` 与 `sql-wasm-browser.wasm` **字节完全相同**
+ * （SHA256 都是 438C88F6…），区别只在文件名：
+ *   - Node 走 `sql.js/dist/sql-wasm.js` → 请求 `sql-wasm.wasm`
+ *   - 浏览器（Vite 的 `browser` 条件）走 `sql.js/dist/sql-wasm-browser.js` → 请求 `sql-wasm-browser.wasm`
+ * 所以把名字钉死成一份，两种构建才都能只带一个文件。
+ */
+const WASM_FILE = 'sql-wasm.wasm'
+
+/** sql.js 的 locateFile：任何 wasm 请求都归一到唯一那份文件（非 wasm 请求原样返回） */
+export function locateWasm(file: string): string {
+  return /\.wasm$/i.test(file) ? WASM_FILE : file
+}
 
 /** sql.js export() 内部是 close+reopen，会丢掉所有 per-connection PRAGMA，每次落盘后必须重设 */
 export const REQUIRED_PRAGMAS = ['PRAGMA foreign_keys=ON']
@@ -53,6 +81,7 @@ export class H5Database implements IDatabase {
   private db: SqlJsDatabase | null = null
   private dbName: string
   private saveScheduled = false
+  private saveTimer: ReturnType<typeof setTimeout> | null = null
   private txDepth = 0
   private lastSaveFailed = false
 
@@ -62,7 +91,7 @@ export class H5Database implements IDatabase {
 
   async init(): Promise<void> {
     const SQL = await initSqlJs({
-      locateFile: (file: string) => file
+      locateFile: locateWasm
     })
     const raw = localStorage.getItem(STORAGE_KEY_PREFIX + this.dbName)
     if (raw) {
@@ -80,12 +109,19 @@ export class H5Database implements IDatabase {
     this.db.run('PRAGMA journal_mode=WAL')
     applyPragmas(this.db)
 
-    window.addEventListener('beforeunload', () => this.flush())
+    // 三条卸载/切后台路径都要同步兜底：合批窗口内切走不能丢数据
+    window.addEventListener('beforeunload', () => this.flushNow())
+    window.addEventListener('pagehide', () => this.flushNow())
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden) this.flushNow()
+      })
+    }
   }
 
   async close(): Promise<void> {
     try {
-      this.flush()
+      this.flushNow()
     } finally {
       this.db?.close()
       this.db = null
@@ -102,6 +138,27 @@ export class H5Database implements IDatabase {
     return this.txDepth > 0
   }
 
+  /** 取消排队中的合批落盘（不落盘） */
+  private cancelScheduled(): void {
+    if (this.saveTimer !== null) {
+      clearTimeout(this.saveTimer)
+      this.saveTimer = null
+    }
+    this.saveScheduled = false
+  }
+
+  /**
+   * 立即同步落盘。
+   *
+   * 调用点：`transaction()` 退出、`close()`、`beforeunload` / `pagehide` /
+   * `visibilitychange(hidden)`。语义是「返回时数据已在 localStorage 里」，
+   * 合批只影响「多久落一次」，不影响这一点。
+   */
+  flushNow(): void {
+    this.cancelScheduled()
+    this.flush()
+  }
+
   /** Export DB to localStorage */
   private flush(): void {
     if (!this.db) {
@@ -112,7 +169,7 @@ export class H5Database implements IDatabase {
       // 事务中途绝不能 export：会静默提交前半段并摧毁事务。
       // 但必须在这里复位 saveScheduled，否则它永久停在 true，
       // 之后 scheduleSave() 全部早退，整个会话再也不会落盘。
-      // 事务结束时的 finally 会重新排一次。
+      // 事务结束时的 finally 会 flushNow() 补一次。
       this.saveScheduled = false
       return
     }
@@ -131,12 +188,23 @@ export class H5Database implements IDatabase {
     }
   }
 
-  /** Debounced save — batches writes within the same microtask cycle */
+  /**
+   * 把落盘排进 250ms 时间窗：窗口内无论写多少次，只落盘一次。
+   *
+   * 与旧实现的唯一行为差异是「更少的落盘次数」，不是「更晚才安全」：
+   * 事务退出/卸载都会同步落盘，绝不会出现「await 返回了但数据没进存储」。
+   */
   private scheduleSave(): void {
-    if (this.saveScheduled) return
-    if (this.txDepth > 0) return // COMMIT/ROLLBACK 时统一补一次
+    if (this.txDepth > 0) return // 事务退出时 flushNow() 统一落一次
+    if (this.saveScheduled) return // 窗口内已有一次排队的落盘
     this.saveScheduled = true
-    Promise.resolve().then(() => this.flush())
+    this.saveTimer = setTimeout(() => {
+      this.saveTimer = null
+      this.flush()
+    }, SAVE_WINDOW_MS)
+    // Node（测试环境）里不要因为这个计时器拖住进程退出；浏览器没有 unref，忽略即可
+    const timer = this.saveTimer as unknown as { unref?: () => void }
+    if (timer && typeof timer.unref === 'function') timer.unref()
   }
 
   async execute(sql: string, params?: any[]): Promise<void> {
@@ -148,14 +216,17 @@ export class H5Database implements IDatabase {
     const stmt = this.db!.prepare(sql)
     if (params) stmt.bind(params)
     const results: T[] = []
+    // 列名只解析一次（REVIEW-D §P2）：同一个 statement 的行必然同构
+    let keys: string[] | null = null
+    let targets: string[] | null = null
     while (stmt.step()) {
       const row = stmt.getAsObject() as Record<string, unknown>
-      // Convert snake_case keys to camelCase to match TypeScript interfaces
-      const mapped: Record<string, unknown> = {}
-      for (const key of Object.keys(row)) {
-        const camelKey = key.replace(/_([a-z])/g, (_, c) => c.toUpperCase())
-        mapped[camelKey] = row[key]
+      if (keys === null) {
+        keys = Object.keys(row)
+        targets = camelKeys(keys)
       }
+      const mapped: Record<string, unknown> = {}
+      for (let i = 0; i < keys.length; i++) mapped[targets![i]] = row[keys[i]]
       results.push(mapped as T)
     }
     stmt.free()
@@ -185,7 +256,9 @@ export class H5Database implements IDatabase {
       throw e
     } finally {
       this.txDepth--
-      if (this.txDepth === 0) this.scheduleSave()
+      // 事务退出必须「同步落盘」：合批窗口不适用于事务边界，
+      // 保证「transaction() 的 await 返回 ⇒ 数据已在存储里」。
+      if (this.txDepth === 0) this.flushNow()
     }
   }
 }

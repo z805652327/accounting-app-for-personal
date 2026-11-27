@@ -53,17 +53,21 @@
 import { ref, computed } from 'vue'
 import {  onLoad  } from '@/uni-shim'
 import { getDatabase } from '@/database/factory'
-import { TransactionRepository, type TransactionDetail } from '@/repositories/transaction-repo'
-import type { JournalEntry, EditHistory } from '@/types'
+import {
+  TransactionRepository,
+  type TransactionDetail,
+  type JournalEntryWithSubject,
+} from '@/repositories/transaction-repo'
+import type { EditHistory } from '@/types'
 
 const tx = ref<TransactionDetail | null>(null)
-const entries = ref<JournalEntry[]>([])
+const entries = ref<JournalEntryWithSubject[]>([])
 const history = ref<EditHistory[]>([])
-const subjectNames = ref<Map<number, string>>(new Map())
 /** 分录科目名：查不到时才退回 id，方便排查而不是静默显示内部编号 */
-function entrySubjectName(je: JournalEntry): string {
+function entrySubjectName(je: JournalEntryWithSubject): string {
   if (!je.subjectId) return '—'
-  return subjectNames.value.get(je.subjectId) ?? `科目#${je.subjectId}`
+  if (je.subjectName) return je.subjectCode ? `${je.subjectCode} ${je.subjectName}` : je.subjectName
+  return `科目#${je.subjectId}`
 }
 const recLoading = ref(false)
 const isExpense = computed(() => ['expense','salary','asset_purchase','loan_repay','prepaid_amortize','credit_card_spend'].includes(tx.value?.txType || ''))
@@ -78,24 +82,27 @@ const typeName = computed(() => {
   return map[tx.value?.txType || ''] || tx.value?.txType || ''
 })
 
+/**
+ * 只取这一笔交易相关的数据（3 条 SQL、个位数行）。
+ * 旧写法有两条浪费：① `findById` 拿到的行随后被 `findDetailById` 覆盖；
+ * ② 为了分录里的 subject_id 把整张 `accounting_subjects`（120+ 行）拉回来，
+ *    只为了 2 条分录的科目名。审查 D 实测：5 次 SQL / 1098 行 / 16.4ms。
+ */
 async function load(id: number) {
   const db = await getDatabase()
   const repo = new TransactionRepository(db)
-  const t = await repo.findById(id)
-  if (t) {
-    entries.value = await repo.getJournalEntries(id)
-    history.value = await db.query<EditHistory>(
-      'SELECT * FROM edit_history WHERE transaction_id = ? ORDER BY created_at DESC', [id]
-    )
-    // 分录里只有 subject_id，界面必须显示科目名 —— 之前落成"科目#50"这种内部 id
-    const subs = await db.query<{ id: number; code: string; name: string }>(
-      'SELECT id, code, name FROM accounting_subjects'
-    )
-    subjectNames.value = new Map(subs.map(s => [s.id, `${s.code} ${s.name}`]))
-    // 按 id 单行查询（带科目/账户名）。旧写法为拿 1 行把前 1000 行全查出来，
-    // 交易超过 1000 笔时 find 不到自己 → 详情页空白（审查 D 的 C3）。
-    tx.value = await repo.findDetailById(id)
+  const detail = await repo.findDetailById(id)
+  if (!detail) {
+    tx.value = null
+    entries.value = []
+    history.value = []
+    return
   }
+  entries.value = await repo.getJournalEntriesWithSubject(id)
+  history.value = await db.query<EditHistory>(
+    'SELECT * FROM edit_history WHERE transaction_id = ? ORDER BY created_at DESC', [id]
+  )
+  tx.value = detail
 }
 
 function editTx() {

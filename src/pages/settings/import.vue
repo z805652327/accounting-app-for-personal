@@ -50,7 +50,7 @@
 </template>
 
 <script setup lang="ts">
-import { uni } from '@/uni-shim'
+import { uni, readPickedFileText } from '@/uni-shim'
 import { ref, computed } from 'vue'
 import { getDatabase } from '@/database/factory'
 import { importBackup, chooseFileWithTimeout, type ImportIssue } from './import-pipeline'
@@ -85,8 +85,11 @@ async function pickFile() {
       return
     }
 
-    const resp = await fetch(file)
-    const data = await resp.json()
+    // BF-12：不能用裸 fetch 读 blob:，Electron 的 CSP connect-src 不含 blob: 时会被
+    // 直接拦成 Failed to fetch，用户点「导入」什么都不会发生。
+    // readPickedFileText 优先读内存里的原始 File（不经过网络栈），读不到才回落 fetch。
+    const text = await readPickedFileText(file)
+    const data = JSON.parse(text)
 
     const total = Array.isArray(data?.transactions) ? data.transactions.length : 0
     progress.value = { current: 0, total }

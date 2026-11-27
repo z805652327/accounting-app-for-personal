@@ -51,31 +51,77 @@ export class DepreciationService {
    * 「产生该配置的购置交易」判断其存续：资产购置交易被软删后，这台资产已经不在账上，
    * 不能再继续计提（否则固定资产净值被折成负数，而报表仍显示平衡）。
    * 找不到对应购置交易的历史配置按"有效"处理，避免误伤老数据。
+   *
+   * 第四轮 P1（软删处置后永久不再折旧）：`is_active = 0` 可能是**处置交易**写下的，
+   * 处置被软删/永久删后那笔交易不该再让资产"永久停产"。所以这里改成**派生**判断：
+   * 只要该资产账户下没有"活着的 asset_dispose"，配置就算有效 —— 于是
+   *   软删处置 → 自动恢复可折旧；恢复处置 → 自动重新终止；永久删除处置 → 同样恢复。
+   * 全程只读、天然幂等（连点两次不会变两条配置，也不会重复冲销）。
    */
   async findAll(): Promise<DepreciationConfig[]> {
     return this.db.query<DepreciationConfig>(
-      `SELECT ${DEP_COLS} FROM depreciation_configs dc
-       WHERE dc.is_active = 1
-         AND (
-           EXISTS (
-             SELECT 1 FROM transactions t
-             WHERE t.l3_subject_id = dc.account_id
-               AND t.tx_type = 'asset_purchase'
-               AND t.is_deleted = 0
-           )
-           OR NOT EXISTS (
-             SELECT 1 FROM transactions t
-             WHERE t.l3_subject_id = dc.account_id
-               AND t.tx_type = 'asset_purchase'
-           )
-         )
+      `SELECT id, account_id as accountId, asset_name as assetName,
+              original_value as originalValue, residual_value as residualValue,
+              useful_months as usefulMonths, method,
+              depreciation_subject_id as depreciationSubjectId, start_date as startDate,
+              CASE WHEN ${DepreciationService.effectiveActive('dc')} THEN 1 ELSE 0 END as is_active,
+              created_at as createdAt
+       FROM depreciation_configs dc
+       WHERE ${DepreciationService.effectiveActive('dc')}
+         AND ${DepreciationService.purchaseAlive('dc')}
        ORDER BY dc.start_date`
     )
   }
 
+  /**
+   * 「有效活跃」= 数据库标志为 1，或（标志为 `DISPOSED` 且该资产已没有生效中的处置凭证）。
+   *
+   * 编码说明：处置交易把配置写成 `DISPOSED`（=2）而不是 0 ——
+   * 0 表示"用户显式停用 / 提前终止"，必须永久有效；2 表示"因处置而终止"，
+   * 处置被软删/永久删后应当自动恢复可折旧。两者不能混用，否则要么把用户的停用弄丢，
+   * 要么让资产永久停产。
+   */
+  private static readonly DISPOSED = 2
+
+  private static effectiveActive(alias: string): string {
+    return `(${alias}.is_active = 1 OR (${alias}.is_active = ${DepreciationService.DISPOSED}
+      AND NOT ${DepreciationService.disposeAlive(alias)}))`
+  }
+
+  /** 该资产账户下是否存在**未删除**的处置凭证 */
+  private static disposeAlive(alias: string): string {
+    return `EXISTS (
+      SELECT 1 FROM transactions t
+      WHERE t.l3_subject_id = ${alias}.account_id
+        AND t.tx_type = 'asset_dispose'
+        AND t.is_deleted = 0)`
+  }
+
+  /** 购置交易仍在账上（找不到购置交易的历史配置按有效处理，避免误伤老数据） */
+  private static purchaseAlive(alias: string): string {
+    return `(
+      EXISTS (
+        SELECT 1 FROM transactions t
+        WHERE t.l3_subject_id = ${alias}.account_id
+          AND t.tx_type = 'asset_purchase'
+          AND t.is_deleted = 0)
+      OR NOT EXISTS (
+        SELECT 1 FROM transactions t
+        WHERE t.l3_subject_id = ${alias}.account_id
+          AND t.tx_type = 'asset_purchase')
+    )`
+  }
+
   async findById(id: number): Promise<DepreciationConfig | null> {
     return this.db.queryOne<DepreciationConfig>(
-      `SELECT ${DEP_COLS} FROM depreciation_configs WHERE id = ?`, [id]
+      `SELECT id, account_id as accountId, asset_name as assetName,
+              original_value as originalValue, residual_value as residualValue,
+              useful_months as usefulMonths, method,
+              depreciation_subject_id as depreciationSubjectId, start_date as startDate,
+              CASE WHEN ${DepreciationService.effectiveActive('dc')} THEN 1 ELSE 0 END as is_active,
+              created_at as createdAt
+       FROM depreciation_configs dc WHERE dc.id = ?`,
+      [id]
     )
   }
 
@@ -142,8 +188,19 @@ export class DepreciationService {
     if (newResidual < 0) throw new Error('残值不能为负')
     if (!(newMonths > 0)) throw new Error('使用月数必须大于 0')
 
-    // DP-03: 未显式传 isActive 时沿用数据库里的值（而不是一律写 1）
-    const isActive = data.isActive !== undefined ? (data.isActive ? 1 : 0) : (old.isActive ? 1 : 0)
+    // DP-03: 未显式传 isActive 时沿用数据库里的值（而不是一律写 1）；
+    // 并保留"终止来源"：2 = 因处置终止（处置被删后可恢复），0 = 显式停用/提前终止（永久）。
+    let isActive: number
+    if (data.isActive !== undefined) {
+      isActive = data.isActive ? 1 : 0
+    } else {
+      const raw = await this.db.queryOne<{ v: number | null }>(
+        'SELECT is_active as v FROM depreciation_configs WHERE id = ?', [id]
+      )
+      const rawValue = Number(raw?.v ?? 1)
+      isActive = rawValue === DepreciationService.DISPOSED ? DepreciationService.DISPOSED
+        : (old.isActive ? 1 : 0)
+    }
 
     const monthsElapsed = monthsBetween(localDateString(old.startDate), localDateString(now))
     const accumulated = await this.getAccumulatedDepreciation(old.accountId)

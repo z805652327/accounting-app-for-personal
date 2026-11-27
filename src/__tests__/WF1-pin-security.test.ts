@@ -365,12 +365,14 @@ describe('WF1 App.vue / PinDialog.vue 接线契约', () => {
     expect(appSrc).toContain("status === 'booting'")
     expect(appSrc).toContain("status === 'locked-out'")
     expect(appSrc).toContain('<PinDialog')
-    // router-view 在 v-else 分支里（即只有 ready 之后才挂载）
-    const tpl = appSrc.slice(appSrc.indexOf('<template>'), appSrc.indexOf('</template>'))
-    const readyIdx = tpl.indexOf('<template v-else>')
+    // WI2 起账本分支改用显式判据 shouldRenderLedger(status)（不再是裸 v-else）。
+    // 模板里有嵌套 <template v-else-if>，所以按 <script setup 切，不能按第一个 </template> 切。
+    const tpl = appSrc.slice(0, appSrc.indexOf('<script setup'))
+    const gateIdx = tpl.indexOf('shouldRenderLedger(status)')
     const routerIdx = tpl.indexOf('<router-view />')
-    expect(readyIdx).toBeGreaterThan(-1)
-    expect(routerIdx).toBeGreaterThan(readyIdx)
+    expect(gateIdx).toBeGreaterThan(-1)
+    expect(routerIdx).toBeGreaterThan(gateIdx)
+    expect(tpl).not.toMatch(/<template\s+v-else\s*>/)
   })
 
   it('App.vue checks the PIN before loading data / rendering', () => {
