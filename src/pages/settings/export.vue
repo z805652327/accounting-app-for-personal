@@ -184,6 +184,16 @@ async function downloadBlob(data: Uint8Array | string, filename: string, mime: s
 
 async function doExportTx() {
   if (!await checkPin()) return
+  // REVIEW-E P2：日期是自由文本输入，必须先过白名单（同时也会进文件名）
+  const DATE_RE = /^\d{4}-\d{2}-\d{2}$/
+  if (startDate.value && !DATE_RE.test(startDate.value)) {
+    uni.showToast({ title: '开始日期格式应为 YYYY-MM-DD', icon: 'none' })
+    return
+  }
+  if (endDate.value && !DATE_RE.test(endDate.value)) {
+    uni.showToast({ title: '结束日期格式应为 YYYY-MM-DD', icon: 'none' })
+    return
+  }
   loading.value = true
   try {
     const db = await getDatabase()

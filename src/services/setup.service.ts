@@ -62,8 +62,18 @@ export class SetupService {
   /**
    * DP-11: 先全量校验再动数据库（名称非空、余额是有限数、科目存在）。
    * DP-10: 期初日期用本地日期工具，不再 `setDate(0)` + `toISOString()`（负时区会差一天）。
+   *
+   * 审查 C/P2（setup 边界）:
+   * - 余额取**绝对值**，方向由账户类型决定（负数资产 → 贷 资产科目，负数负债 → 借 负债科目），
+   *   不再写 `debit amount=-1000` 这种负金额分录；
+   * - 余额为 0 的行只建账户、**不写 0 元凭证**；
+   * - 已初始化过直接拒绝（幂等守卫），避免连点两次把期初记两遍。
    */
   async execute(input: SetupInput): Promise<void> {
+    if (await this.isSetupComplete()) {
+      throw new Error('已完成资产初始化，不能重复执行')
+    }
+
     const { assets, liabilities } = await this.validate(input)
     if (assets.length === 0 && liabilities.length === 0) {
       throw new Error('请至少填写一个资产或负债账户')
@@ -83,36 +93,25 @@ export class SetupService {
 
       for (const acc of assets) {
         const accountId = await this.createAccount(accountRepo, acc)
-
-        // 审查 A/P2-4：期初不是现金流。用 'transfer'（与「年末结账」同一约定）——
-        // 现金流分类器对 transfer 返回 null，期初余额只会落在 openingCash，
-        // 不会被算成「经营活动流入」。
-        const txId = await this.db.insert(
-          `INSERT INTO transactions (tx_type, tx_date, amount, subject_id, account_id, note)
-           VALUES ('transfer', ?, ?, ?, ?, '期初余额')`,
-          [txDate, acc.balance, acc.subjectId, accountId]
-        )
-        await this.db.insert(
-          `INSERT INTO journal_entries (transaction_id, account_id, subject_id, direction, amount, entry_date)
-           VALUES (?, ?, ?, 'debit', ?, ?)`,
-          [txId, accountId, acc.subjectId, acc.balance, txDate]
-        )
+        await this.postOpening({
+          subjectId: acc.subjectId,
+          accountId,
+          balance: acc.balance,
+          baseDirection: 'debit',   // 资产正常在借方
+          txDate,
+        })
         totalAssets += acc.balance
       }
 
       for (const acc of liabilities) {
         const accountId = await this.createAccount(accountRepo, acc)
-
-        const txId = await this.db.insert(
-          `INSERT INTO transactions (tx_type, tx_date, amount, subject_id, account_id, note)
-           VALUES ('transfer', ?, ?, ?, ?, '期初余额')`,
-          [txDate, acc.balance, acc.subjectId, accountId]
-        )
-        await this.db.insert(
-          `INSERT INTO journal_entries (transaction_id, account_id, subject_id, direction, amount, entry_date)
-           VALUES (?, ?, ?, 'credit', ?, ?)`,
-          [txId, accountId, acc.subjectId, acc.balance, txDate]
-        )
+        await this.postOpening({
+          subjectId: acc.subjectId,
+          accountId,
+          balance: acc.balance,
+          baseDirection: 'credit',  // 负债正常在贷方
+          txDate,
+        })
         totalLiabilities += acc.balance
       }
 
@@ -142,6 +141,39 @@ export class SetupService {
   }
 
   // ── 内部工具 ────────────────────────────────────────────────
+
+  /**
+   * 写一条期初余额交易 + 分录。金额永远取正、方向按「类型基准方向 × 余额符号」决定：
+   * 资产 -1000 → 贷 1000（资产减少）；负债 -1000 → 借 1000（负债减少）。
+   * 余额为 0 时直接跳过（不写 0 元凭证）。
+   */
+  private async postOpening(params: {
+    subjectId: number
+    accountId: number
+    balance: number
+    baseDirection: 'debit' | 'credit'
+    txDate: string
+  }): Promise<void> {
+    const amount = round2(Math.abs(params.balance))
+    if (!(amount > 0)) return   // 0 余额：只建账户
+
+    const direction = params.balance >= 0
+      ? params.baseDirection
+      : (params.baseDirection === 'debit' ? 'credit' : 'debit')
+
+    // 审查 A/P2-4：期初不是现金流，用 'transfer'（与「年末结账」同一约定），
+    // 现金流分类器对它返回 null → 期初只落在 openingCash。
+    const txId = await this.db.insert(
+      `INSERT INTO transactions (tx_type, tx_date, amount, subject_id, account_id, note)
+       VALUES ('transfer', ?, ?, ?, ?, '期初余额')`,
+      [params.txDate, amount, params.subjectId, params.accountId]
+    )
+    await this.db.insert(
+      `INSERT INTO journal_entries (transaction_id, account_id, subject_id, direction, amount, entry_date)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      [txId, params.accountId, params.subjectId, direction, amount, params.txDate]
+    )
+  }
 
   /** 校验 + 跳过完全空白的行；返回可直接入库的数据 */
   private async validate(input: SetupInput): Promise<{ assets: SetupAccountInput[]; liabilities: SetupAccountInput[] }> {

@@ -111,6 +111,12 @@ CREATE INDEX idx_tx_deleted   ON transactions(is_deleted, deleted_at);
 >   ② Excel 导出行结构（`excel-export.service.ts`）：金额列只放**计入合计**的行——`StatementRow.isHeader=true` 的 L1 表头、资产负债表的分组标题与 L2 明细（原值/累计折旧）都不进金额列（明细金额挪到第三列）。导出 `incomeStatementRows()/balanceSheetRows()` 是纯函数，可单测；金额列求和 === 合计行。现金流量表在 `excel-export.service.ts` 里**没有**导出路径，不存在同类问题。
 > - 给 WP-E 的接口：`classifyCashFlow()` 已新增 `opening → null`、`TX_TYPE_NAMES.opening = '期初余额'`。若按审查 A「期初余额被算成经营流入」改用独立 `tx_type = 'opening'`，报表侧无需再改（改 note 过滤则与报表无关）。
 > - 第二轮新增测试：`src/__tests__/WD-export-indicator.test.ts`（指标期间口径 / 导出行相加 === 合计 / 资产负债表明细不进合计）。
+> - **独立审查 C 的 P1 已修（WP-D 第三轮，C-3 现金流量表）**：
+>   ① `closingCash` 改为 `getCashBalance(cashAccounts, periodEnd)` 的**真实余额**（不再 `opening + netIncrease` 推算），`openingCash` / `closingCash` 永远与账户余额一致，相邻月份「上月期末 = 本月期初」恒成立。
+>   ② 新增字段 `unclassifiedNet = closingCash − openingCash − netIncrease`，把"没进入任何分类的现金变动"显式暴露（正常为 0），`netIncrease` 仍是三大分类合计。
+>   ③ **转账口径判断**：`classifyCashFlow('transfer')` 保持 `null`（现金↔现金内部搬运、净额 0），但**现金 → 负债账户**（还信用卡/还款，`add.vue` 转账目标可直接选负债账户）按对方科目/账户性质归为 **financing**；对方是资产账户 → investing；对方科目配了 `cash_flow_category` 则以配置为准（RG-05 优先）。行名显示为「转账（招行信用卡）」。
+> - 第三轮新增测试：`src/__tests__/WD-cashflow.test.ts`（转账还卡 `opening + netIncrease === closingCash`、未分类差额 `unclassifiedNet`、现金↔现金转账不计、3 月期末 === 4 月期初、跨年 12 月期末 === 1 月期初）。
+> - 给 WP-F 的提示：`pages/reports/cash-flow.vue` 目前只显示 `netIncrease`；若 `unclassifiedNet !== 0`，建议加一行「未分类现金变动」说明差额，否则用户会看到"净增加额 0 但期末余额变了"。
 
 ### WP-E 折旧/摊销/定期/待办/初始化 — 写作用域 `depreciation.service.ts`、`amortization.service.ts`、`recurring.service.ts`、`pending.service.ts`、`setup.service.ts`
 
@@ -161,6 +167,24 @@ CREATE INDEX idx_tx_deleted   ON transactions(is_deleted, deleted_at);
 >   现金流分类器对它返回 `null` → 期初只落在 `openingCash`，不再算成「经营活动流入」。
 >   备注：`src/stores/accounts.ts:60-76`（新增账户时的期初余额）仍是 `income`/`expense`，同一问题，属 WP-F 作用域。
 > - 新增测试：`src/__tests__/WE-review-a.test.ts`（11 条）。
+>
+> **WP-E 三轮（审查 C / 会计与数据正确性）**
+> - **C-1 摊销末期倒挤**：每期金额由 `periodAmount()` 产出（理论月额 → **末期 = 应摊总额 − 已摊累计**），
+>   Σ各期 === `total_amount`，14100 精确归零（100/3、100/6、100/7、1000/3 均有实测）；`executePending`
+>   落账金额以计划为准，并再夹一次「14100 归集账户的剩余借方余额」——摊满后再执行直接抛错，不会摊成负资产。
+> - **C-2 编辑预付不重摊**：已摊期数取 `max(表内 periods − remaining_periods, 账本里 14100 贷方分录期数)`；
+>   计划被 WP-C 重建、`remaining_periods` 复位成全部期数时仍能识别已摊进度（保守口径：宁可少摊也不摊成负数）。
+>   `executePending` 的用户名写回也改成 `remaining = periods − (已摊+1)`，可自愈历史脏 `remaining_periods`。
+> - **C-3 重复终止守卫**：`terminate()` 入口 `if (!config.isActive) throw '该折旧配置已终止，不能重复终止'`。
+> - **C-4 折旧参数校验**：`create()` 拒绝 `usefulMonths` 非正整数、`原值 <= 0`、`残值 < 0`、`残值 >= 原值`
+>   （旧实现会退化成「1 期提完全部原值」或静默产 0 期待办）。
+> - **C-5 setup 边界**：余额取绝对值、方向按「类型基准方向 × 余额符号」决定（负数资产 → 贷资产科目，
+>   负数负债 → 借负债科目），不再出现负金额分录/负 `transactions.amount`；余额 0 只建账户不写 0 元凭证；
+>   `execute()` 入口加 `isSetupComplete()` 幂等守卫，重复执行直接拒绝。
+> - 新增测试：`src/__tests__/WE-review-c.test.ts`（14 条）。
+> - ⚠️ 两处随行为变更同步更新的**旧断言**（原断言锁的是 bug，不是放宽）：
+>   `WE-pending-setup.test.ts` 的负余额用例由「`transactions.amount === -1200`」改为「金额 1200 + 借方 + 全表无负金额」；
+>   `WE-amortization.test.ts` 的「摊完」用例改为走新的计划推导金额（仍断言 remaining=0、is_active=0、待办 0）。
 
 ### WP-F 页面/组件/store/shim — 写作用域 `src/pages/**`、`src/components/**`、`src/stores/**`、`src/uni-shim.ts`、`src/App.vue`
 | ID | 严重度 | 位置 | 问题 | 修法 |
@@ -219,4 +243,11 @@ CREATE INDEX idx_tx_deleted   ON transactions(is_deleted, deleted_at);
 - **WP-F2 文案改进**：导入拒绝时除逐条 id 外补一条文件级说明「请先在目标库建好同名账户/科目，或改用同一台设备导出后导入（本次未写入任何数据）」。（后续 P1-B 修复后，这条只在「备份依赖段与目标库都没有」时才会出现。）
 - **WP-F2 修复（审查 B P1-A，阻塞级）**：「恢复出厂设置」原先先删 `transactions` → 被 5 张子表外键拦下，100% 失败且一行没删。现抽成 `src/pages/settings/factory-reset.ts`：子表优先的删除顺序 + `db.transaction` + 清理 `<table>_orphans` / `<table>__v2_new` 归档表 + 用户科目按 level 倒序删 + `app_settings` 保留 `db_version` + 重建预置科目/指标；失败弹真实原因。测试 `WF2-factory-reset.test.ts`。
 - **WP-F2 修复（审查 B P1-B，阻塞级）**：备份无法跨设备恢复。导入前先补齐依赖实体：`subjects` 按 `code`、`accounts` 按 `subject_code` 判重插入/复用，建 `备份id → 目标库id` 映射；交易与分录的所有外键通过映射翻译，不再照抄备份 id；同一事务内，失败整体回滚。端到端测试见 `WF2-import-export.test.ts`「P1-B 跨设备恢复」。报告新增 `createdSubjects`/`createdAccounts`。
+- **WP-F2 修复（REVIEW-E / task-10，安全类）**：
+  1. 金额上界与 NaN 绕过：`checkAmount()` 要求有限、>0、≤ `1e12`、能安全收口到分；借贷平衡检查改为「先判有限再判差值」，`NaN >= 0.005` 恒 false 的绕过被堵死；`round2` 对非有限/非安全整数返回 `NaN`。
+  2. 交易 id / 分录 id 唯一性：重复 id 直接拒绝（旧行为会让分录被写两遍，100 → 700）。
+  3. 金额一致性：`AMOUNT_EQUALS_DEBIT_TYPES`（11 类）强校验 `amount == Σdebit`；`investment_sell` / `asset_dispose` 按语义只校验 `amount ≤ Σdebit`；`valuation_adjust` 的 amount 是目标市值，不参与该检查。
+  4. CSV 公式注入：`escapeCsv()` 对以 `= + - @ \t \r` 开头的文本单元格前置 `'`，金额列保持纯数值。
+  5. 文件名净化：`sanitizeFilenameSegment()` / `sanitizeExtension()` 去掉路径分隔符、引号、控制字符、`..`，基名截断 80；`export.vue` 的日期输入先过 `YYYY-MM-DD` 白名单。
+  6. 附带：备份里的 `is_system` 一律强制 0（系统科目只由 seed 产生）；`subjects`/`accounts` 段上限 500/100。测试 `WF2-import-security.test.ts`（26 条）。
 - 细节与格式约定见 `docs/BUGS-REPORT-WP-F2.md`。

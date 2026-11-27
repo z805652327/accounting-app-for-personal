@@ -106,10 +106,11 @@ export class ExcelExportService {
 
     for (const tx of rows) {
       csvRows.push([
-        tx.txDate,
+        this.escapeCsv(tx.txDate),
         this.escapeCsv(txTypeNames[tx.txType] || tx.txType),
         this.escapeCsv(tx.subjectName),
-        tx.amount.toFixed(2),
+        // 金额列是纯数值：负号是数值符号，不能当公式前缀加 `'`
+        Number.isFinite(tx.amount) ? tx.amount.toFixed(2) : '',
         this.escapeCsv(tx.accountName || ''),
         this.escapeCsv(tx.toAccountName || ''),
         this.escapeCsv(tx.note || ''),
@@ -208,10 +209,23 @@ ${tableRows}
       .replace(/"/g, '&quot;')
   }
 
+  /**
+   * CSV 单元格：先中和公式注入，再处理分隔符/引号。
+   *
+   * REVIEW-E P1：`=cmd|' /C calc'!A0` 这类值原样落盘后，用户「导出 → 用 Excel/WPS
+   * 打开」就等于执行账本里的内容（DDE / 外部引用）。以 `= + - @ \t \r` 开头的文本
+   * 单元格必须前置 `'`（Excel 视为文本），并对引号做双写转义。
+   *
+   * 注意：纯数值列（金额）由调用方直接写入，不走这里——负号是数值符号，不是公式前缀。
+   */
   private escapeCsv(s: string): string {
-    if (s.includes(',') || s.includes('"') || s.includes('\n')) {
-      return `"${s.replace(/"/g, '""')}"`
+    let value = s === null || s === undefined ? '' : String(s)
+    if (/^[=+\-@\t\r]/.test(value)) {
+      value = "'" + value
     }
-    return s
+    if (value.includes(',') || value.includes('"') || value.includes('\n') || value.includes('\r')) {
+      return `"${value.replace(/"/g, '""')}"`
+    }
+    return value
   }
 }

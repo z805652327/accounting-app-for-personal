@@ -10,6 +10,36 @@
 
 const pad = (n: number, len = 2): string => String(n).padStart(len, '0')
 
+/** 文件名基名长度上限（Windows/macOS/Android 都安全） */
+export const MAX_FILENAME_BASE = 80
+
+/**
+ * 文件名净化（REVIEW-E P2）：
+ * `startDate` 之类是自由文本，能拼出 `../`、引号、换行；在 Android 上这串会直接交给
+ * `Filesystem.writeFile({ path })`，等于把路径拼接权交给用户输入。
+ *
+ * 规则：把所有路径分隔符与保留字符替换为 `_`、折叠 `..`、去掉首尾的点/空格/下划线、
+ * 截断到 80 字符；结果为空时用 `unknown`。
+ */
+export function sanitizeFilenameSegment(raw: unknown, max = MAX_FILENAME_BASE): string {
+  let s = String(raw ?? '')
+    // 路径分隔符 + Windows 保留字符 + 控制字符
+    .replace(/[\\/:*?"<>|\x00-\x1F\x7F]/g, '_')
+    // 连续的点折叠（`..` 是目录穿越的唯一手段）
+    .replace(/\.{2,}/g, '.')
+    // 首尾的「点 / 空格 / 下划线」都不要（Windows 不允许结尾点；下划线开头难看）
+    .replace(/^[.\s_]+/, '')
+    .replace(/[.\s_]+$/, '')
+  if (s.length > max) s = s.slice(0, max).replace(/[.\s_]+$/, '')
+  return s || 'unknown'
+}
+
+/** 扩展名只保留字母数字（防止 `csv/../../x` 之类混进来） */
+export function sanitizeExtension(ext: unknown): string {
+  const cleaned = String(ext ?? '').replace(/^\./, '').replace(/[^A-Za-z0-9]/g, '')
+  return cleaned || 'dat'
+}
+
 /** `YYYYMMDD-HHmmss-SSS`，精确到毫秒，保证同一秒内连续导出也不撞名。 */
 export function timestampSlug(date: Date = new Date()): string {
   return (
@@ -20,8 +50,7 @@ export function timestampSlug(date: Date = new Date()): string {
 }
 
 export function buildExportName(base: string, ext: string, date: Date = new Date()): string {
-  const cleanExt = String(ext).replace(/^\./, '')
-  return `${base}_${timestampSlug(date)}.${cleanExt}`
+  return `${sanitizeFilenameSegment(base)}_${timestampSlug(date)}.${sanitizeExtension(ext)}`
 }
 
 /** 交易明细导出的文件名：前缀带格式与起始日期，尾部带时间戳。 */

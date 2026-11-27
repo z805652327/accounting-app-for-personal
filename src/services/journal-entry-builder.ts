@@ -186,6 +186,7 @@ export class JournalEntryBuilder {
    */
   async process(input: JournalInput): Promise<{ transactionId: number; entries: BuiltEntry[] }> {
     await this.resolve.preload()
+    this.lotCarry = null // 新建交易不吃编辑遗留的"已卖数量"
 
     const normalized = await this.normalize(input)
     // buildEntries 是纯函数：先算成功，再开事务写库
@@ -230,6 +231,7 @@ export class JournalEntryBuilder {
     this.assertUsable(entries, normalized)
     // 借贷不平必须在删旧分录之前炸掉，否则旧数据已被清空
     assertBalanced(entries, '编辑交易分录')
+    this.lotCarry = null // 由 clearSideEffects 在删除旧批次前重新捕获
 
     const amount = this.semanticAmount(normalized)
     const warnings: SideEffectWarning[] = []
@@ -303,7 +305,7 @@ export class JournalEntryBuilder {
       case 'investment_buy':
         return this.persistInvestmentLot(txId, input)
       case 'investment_sell':
-        return this.persistInvestmentSell(input)
+        return this.persistInvestmentSell(txId, input)
       case 'prepaid_amortize':
         return this.persistAmortizationSchedule(txId, input)
       case 'asset_purchase':
@@ -325,11 +327,16 @@ export class JournalEntryBuilder {
     // 只有"这条交易根本没有带 tx id 的批次"（v3 之前入库的老行）才走 NULL 兜底，
     // 否则会误删另一笔老交易的同日同成本批次。
     if (old.txType === 'investment_buy' && old.l3SubjectId) {
+      // REVIEW-C C-2①：编辑前先把"已软删卖出"的回补落地，
+      // 否则下面读到的 remaining_qty 还带着那笔已作废卖出的折减，soldQty 会被高估。
+      await this.materializeSellMarkers(old.l3SubjectId)
+
       if (await this.lotHasTransactionId()) {
         const tagged = await this.db.queryOne<{ c: number }>(
           'SELECT COUNT(*) as c FROM investment_lots WHERE transaction_id = ?', [txId]
         )
         if ((tagged?.c ?? 0) > 0) {
+          await this.captureLotCarry(txId, old)
           await this.db.execute('DELETE FROM investment_lots WHERE transaction_id = ?', [txId])
         } else {
           const warning = await this.deleteOrphanLot(old)
@@ -380,6 +387,7 @@ export class JournalEntryBuilder {
       [l3, date, cost]
     )
     if (matched) {
+      await this.captureLotCarryById(matched.id, cost)
       await this.db.execute('DELETE FROM investment_lots WHERE id = ?', [matched.id])
       return null
     }
@@ -393,6 +401,7 @@ export class JournalEntryBuilder {
     )
 
     if (candidates.length === 1) {
+      await this.captureLotCarryById(candidates[0].id, cost)
       await this.db.execute('DELETE FROM investment_lots WHERE id = ?', [candidates[0].id])
       return null
     }
@@ -409,6 +418,169 @@ export class JournalEntryBuilder {
   /** 只在「有 transaction_id 列」时把范围限制为旧脏行，否则全表 */
   private async orphanLotPredicate(): Promise<string> {
     return (await this.lotHasTransactionId()) ? 'transaction_id IS NULL' : '1 = 1'
+  }
+
+  // ================================================================
+  // 投资批次生命周期（REVIEW-C C-2）
+  // ================================================================
+
+  /**
+   * C-2①：编辑买入前记下"这笔买入已经卖掉多少股、已结转多少成本"。
+   * 重建批次时必须按这两个数折减，否则：
+   *   ① 被卖掉的股份随编辑"复活"（remaining 复位成全量）；
+   *   ② 已结转成本被抹掉，最后一块投资资产永久挂在账上（审查 C 实测残留 800）。
+   * 成本按「成本守恒」还原：新批次的 remaining_cost = 新金额 − 已结转成本，
+   * 这样剩余股份卖完后投资资产正好清零，且整个持仓的累计损益 = 实收 − 实付。
+   */
+  private lotCarry: { soldQty: number; soldCost: number } | null = null
+
+  private async captureLotCarry(txId: number, old: Transaction): Promise<void> {
+    this.lotCarry = null
+    if (old.txType !== 'investment_buy' || !old.l3SubjectId) return
+    const row = await this.db.queryOne<{
+      quantity: number; remainingQty: number; remainingCost: number
+    }>(
+      `SELECT quantity, remaining_qty as remainingQty, remaining_cost as remainingCost
+       FROM investment_lots WHERE transaction_id = ? ORDER BY id LIMIT 1`, [txId]
+    )
+    this.applyCarryFromRow(row, round2(old.amount))
+  }
+
+  private async captureLotCarryById(lotId: number, originalCost: number): Promise<void> {
+    this.lotCarry = null
+    const row = await this.db.queryOne<{
+      quantity: number; remainingQty: number; remainingCost: number
+    }>(
+      `SELECT quantity, remaining_qty as remainingQty, remaining_cost as remainingCost
+       FROM investment_lots WHERE id = ?`, [lotId]
+    )
+    this.applyCarryFromRow(row, originalCost)
+  }
+
+  private applyCarryFromRow(
+    row: { quantity: number; remainingQty: number; remainingCost: number } | null,
+    originalCost: number,
+  ): void {
+    if (!row) return
+    const qty = round2(row.quantity)
+    const remainingQty = round2(row.remainingQty)
+    if (!(qty > 0)) return
+    const soldQty = round2(Math.max(0, qty - remainingQty))
+    if (soldQty <= 0) return
+    const soldCost = round2(Math.max(0, originalCost - round2(row.remainingCost)))
+    this.lotCarry = { soldQty, soldCost }
+  }
+
+  /**
+   * C-2②：卖出的"卖出量/结转成本"要能被回补。
+   *
+   * `investment_lots` 只有买入批次，且卖出是**就地按比例折减**的，一旦卖出交易被软删，
+   * 折减没人撤销 → 账面 100 股、批次只剩 60 股，用户再卖自己的持仓会被"超过持仓"拦住。
+   *
+   * 做法：每次卖出额外写一条**卖出记录行**（同一张表，`remaining_qty = 0` 所以永不参与持仓汇总，
+   * `remaining_cost` 当"回补是否已落地"的标志位：0=未落地，-1=已落地），
+   * 于是"卖出量 + 结转成本"变成了持久数据，软删/恢复都能反推：
+   *   - 卖出被软删且未落地 → 读侧虚拟回补（+qty/+cost），写侧按比例加回批次行；
+   *   - 卖出被恢复但已落地  → 读侧虚拟扣减，写侧按比例再扣回批次行。
+   * 全程幂等，且不需要改动仓储层（软删只翻 `transactions.is_deleted`，这里靠延迟同步自愈）。
+   */
+  private async getSellMarkers(l3SubjectId: number): Promise<{
+    id: number; qty: number; unitCost: number; materialized: boolean; alive: boolean
+  }[]> {
+    // 没有 transaction_id 列（v2 老库）时无法把卖出记录归属到交易，直接视为无记录
+    if (!(await this.lotHasTransactionId())) return []
+    const rows = await this.db.query<{
+      id: number; qty: number; unitCost: number; flag: number; isDeleted: number
+    }>(
+      `SELECT l.id as id, l.quantity as qty, l.unit_cost as unitCost,
+              l.remaining_cost as flag, t.is_deleted as isDeleted
+       FROM investment_lots l
+       JOIN transactions t ON t.id = l.transaction_id AND t.tx_type = 'investment_sell'
+       WHERE l.l3_subject_id = ? AND l.remaining_qty = 0`,
+      [l3SubjectId]
+    )
+    return rows.map(r => ({
+      id: Number(r.id),
+      qty: round2(r.qty),
+      unitCost: Number(r.unitCost) || 0,
+      materialized: round2(r.flag) < 0,
+      alive: Number(r.isDeleted) === 0,
+    }))
+  }
+
+  /** 虚拟回补/扣减（只读）：把"已软删但还没落地"的卖出加回，把"已恢复但已落地"的卖出扣掉 */
+  private async lotMarkerAdjustment(l3SubjectId: number): Promise<{ qty: number; cost: number }> {
+    let qty = 0
+    let cost = 0
+    for (const m of await this.getSellMarkers(l3SubjectId)) {
+      const markerCost = round2(m.qty * m.unitCost)
+      if (!m.alive && !m.materialized) { qty += m.qty; cost += markerCost }
+      else if (m.alive && m.materialized) { qty -= m.qty; cost -= markerCost }
+    }
+    return { qty: round2(qty), cost: round2(cost) }
+  }
+
+  /** 写侧同步：把虚拟调整落地到批次行（幂等），在事务内调用 */
+  private async materializeSellMarkers(l3SubjectId: number): Promise<void> {
+    for (const m of await this.getSellMarkers(l3SubjectId)) {
+      const markerCost = round2(m.qty * m.unitCost)
+      if (!m.alive && !m.materialized) {
+        await this.adjustLotRows(l3SubjectId, m.qty, markerCost)
+        await this.db.execute('UPDATE investment_lots SET remaining_cost = -1 WHERE id = ?', [m.id])
+      } else if (m.alive && m.materialized) {
+        await this.adjustLotRows(l3SubjectId, -m.qty, -markerCost)
+        await this.db.execute('UPDATE investment_lots SET remaining_cost = 0 WHERE id = ?', [m.id])
+      }
+    }
+  }
+
+  /** 按比例给活跃批次加/减 (dQty, dCost)；没有存量持仓时建一条无归属批次承载回补 */
+  private async adjustLotRows(l3SubjectId: number, dQty: number, dCost: number): Promise<void> {
+    if (Math.abs(dQty) < 0.00005 && Math.abs(dCost) < 0.005) return
+    const sum = await this.db.queryOne<{ q: number | null; c: number | null }>(
+      `SELECT SUM(l.remaining_qty) as q, SUM(l.remaining_cost) as c
+       FROM investment_lots l
+       WHERE l.l3_subject_id = ? AND l.remaining_qty > 0 AND ${JournalEntryBuilder.ACTIVE_LOT}`,
+      [l3SubjectId]
+    )
+    const q = round2(sum?.q ?? 0)
+    const c = round2(sum?.c ?? 0)
+
+    if (!(q > 0)) {
+      if (dQty <= 0) return
+      const unit = round2(dCost / dQty)
+      await this.db.insert(
+        `INSERT INTO investment_lots (l3_subject_id, buy_date, quantity, unit_cost, remaining_qty, remaining_cost)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        [l3SubjectId, this.safeDate(new Date().toISOString().slice(0, 10)),
+         round2(dQty), unit, round2(dQty), round2(dCost)]
+      )
+      return
+    }
+
+    const kQ = (q + dQty) / q
+    const kC = c > 0 ? (c + dCost) / c : 1
+    await this.db.execute(
+      `UPDATE investment_lots
+       SET remaining_qty = ROUND(remaining_qty * ?, 4), remaining_cost = ROUND(remaining_cost * ?, 2)
+       WHERE l3_subject_id = ? AND remaining_qty > 0
+         AND (transaction_id IS NULL
+              OR transaction_id IN (SELECT id FROM transactions WHERE is_deleted = 0))`,
+      [kQ, kC, l3SubjectId]
+    )
+  }
+
+  /** 卖出记录行（不参与持仓汇总，只承载卖出量与结转成本） */
+  private async insertSellMarker(
+    txId: number, l3SubjectId: number, sellQty: number, releasedCost: number, date: string,
+  ): Promise<void> {
+    if (!(sellQty > 0)) return
+    await this.db.insert(
+      `INSERT INTO investment_lots
+        (transaction_id, l3_subject_id, buy_date, quantity, unit_cost, remaining_qty, remaining_cost)
+       VALUES (?, ?, ?, ?, ?, 0, 0)`,
+      [txId, l3SubjectId, date, round2(sellQty), Math.round((releasedCost / sellQty) * 1e6) / 1e6]
+    )
   }
 
   /**
@@ -447,12 +619,34 @@ export class JournalEntryBuilder {
     const cost = round2(input.amount)
     const date = this.safeDate(input.txDate)
 
+    // C-2①：编辑买入时必须保留"已卖掉的那部分"，不能把 remaining 重置成全量
+    const carry = this.lotCarry
+    this.lotCarry = null
+    let remainingQty = qty
+    let remainingCost = cost
+    if (carry && carry.soldQty > 0) {
+      if (qty + 0.0001 < carry.soldQty) {
+        throw new Error(
+          `新数量 ${qty} 小于已卖出数量 ${carry.soldQty}，无法编辑这笔买入（请先处理对应的卖出记录）`
+        )
+      }
+      remainingQty = Math.round((qty - carry.soldQty) * 1e4) / 1e4
+      // 成本守恒：已结转给卖出交易的成本不能凭空消失，否则剩余股份卖完账面仍留一块资产
+      remainingCost = round2(cost - carry.soldCost)
+      if (remainingCost < -0.005) {
+        throw new Error(
+          `新金额 ${cost} 小于该买入已结转的成本 ${carry.soldCost}，无法编辑（对应卖出记录的损益会失真）`
+        )
+      }
+      remainingCost = Math.max(0, remainingCost)
+    }
+
     if (await this.lotHasTransactionId()) {
       await this.db.insert(
         `INSERT INTO investment_lots
           (transaction_id, l3_subject_id, buy_date, quantity, unit_cost, remaining_qty, remaining_cost)
          VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        [txId, l3, date, qty, unitCost, qty, cost]
+        [txId, l3, date, qty, unitCost, remainingQty, remainingCost]
       )
       return
     }
@@ -460,14 +654,29 @@ export class JournalEntryBuilder {
     await this.db.insert(
       `INSERT INTO investment_lots (l3_subject_id, buy_date, quantity, unit_cost, remaining_qty, remaining_cost)
        VALUES (?, ?, ?, ?, ?, ?)`,
-      [l3, date, qty, unitCost, qty, cost]
+      [l3, date, qty, unitCost, remainingQty, remainingCost]
     )
   }
 
-  private async persistInvestmentSell(input: JournalInput): Promise<void> {
+  /**
+   * C-2②：卖出 = 先把"作废卖出"的回补落地 → 再按比例折减活跃批次 → 最后记一条卖出记录。
+   * 卖出记录让"卖出量/结转成本"成为持久数据，软删/恢复卖出才能真正回补（见 getSellMarkers 注释）。
+   */
+  private async persistInvestmentSell(txId: number, input: JournalInput): Promise<void> {
     const l3 = input.l3SubjectId
     if (!l3) return
+    const before = await this.getLotSummary(l3)
+    const sellQty = input.quantity && input.quantity > 0
+      ? Math.min(round2(input.quantity), before.totalQty)
+      : before.totalQty
+    const ratio = before.totalQty > 0 ? sellQty / before.totalQty : 0
+    const releasedCost = round2(before.totalCost * ratio)
+
+    await this.materializeSellMarkers(l3)
     await this.reduceLots(l3, input.quantity)
+    if (await this.lotHasTransactionId()) {
+      await this.insertSellMarker(txId, l3, sellQty, releasedCost, this.safeDate(input.txDate))
+    }
   }
 
   private async persistAmortizationSchedule(txId: number, input: JournalInput): Promise<void> {
@@ -1084,6 +1293,14 @@ export class JournalEntryBuilder {
   private static readonly ACTIVE_LOT = `(l.transaction_id IS NULL
      OR l.transaction_id IN (SELECT id FROM transactions WHERE is_deleted = 0))`
 
+  /**
+   * 只读：某投资账户的当前持仓（已把「已软删但还没落地」/「已恢复」的卖出算进来）。
+   * 这是账面上的真实持仓口径；`investment_lots` 行只是延迟同步的缓存。
+   */
+  async getInvestPosition(l3SubjectId: number): Promise<{ totalCost: number; totalQty: number }> {
+    return this.getLotSummary(l3SubjectId)
+  }
+
   private async getLotSummary(l3SubjectId: number): Promise<{ totalCost: number; totalQty: number }> {
     const result = await this.db.queryOne<{ cost: number | null; qty: number | null }>(
       `SELECT SUM(l.remaining_cost) as cost, SUM(l.remaining_qty) as qty
@@ -1092,7 +1309,12 @@ export class JournalEntryBuilder {
          AND ${JournalEntryBuilder.ACTIVE_LOT}`,
       [l3SubjectId]
     )
-    return { totalCost: round2(result?.cost ?? 0), totalQty: round2(result?.qty ?? 0) }
+    // C-2②：把"已软删但还没落地"的卖出虚拟回补回来（纯读，不改库）
+    const adj = await this.lotMarkerAdjustment(l3SubjectId)
+    return {
+      totalCost: round2((result?.cost ?? 0) + adj.cost),
+      totalQty: round2((result?.qty ?? 0) + adj.qty),
+    }
   }
 
   private async reduceLots(l3SubjectId: number, sellQuantity?: number): Promise<void> {

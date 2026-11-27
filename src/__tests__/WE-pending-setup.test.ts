@@ -191,7 +191,7 @@ describe('WP-E 首次初始化（DP-10 / DP-11）', () => {
       liabilities: [],
     })).rejects.toThrow('请至少填写一个')
 
-    // 余额可以是负数（信用卡/透支）
+    // 余额可以是负数（信用卡/透支）—— 但分录必须是「借 1200」而不是「借 -1200」
     await svc.execute({
       accounts: [],
       liabilities: [{
@@ -201,8 +201,26 @@ describe('WP-E 首次初始化（DP-10 / DP-11）', () => {
     })
     const accounts = await db.query<any>('SELECT * FROM accounts')
     expect(accounts.length).toBe(1)
+
     const txs = await db.query<any>('SELECT * FROM transactions')
-    expect(txs[0].amount).toBe(-1200)
+    // 账户期初 + 期初净资产对冲
+    expect(txs.length).toBe(2)
+    // 审查 C/P2：金额永远取正，方向由「类型基准方向 × 余额符号」决定
+    expect(txs.every((t: any) => t.amount > 0), '不允许出现负金额交易').toBe(true)
+
+    const cardSubjectId = await resolve.id('20100')
+    const entries = await db.query<any>('SELECT * FROM journal_entries')
+    expect(entries.length).toBe(2)
+    expect(entries.every((e: any) => e.amount > 0), '不允许出现负金额分录').toBe(true)
+
+    const cardEntry = entries.find((e: any) => e.subjectId === cardSubjectId)!
+    expect(cardEntry.amount).toBe(1200)
+    expect(cardEntry.direction, '负负债 = 借款减少 = 借方').toBe('debit')
+
+    // 借贷仍然平衡：Dr 20100 1200 / Cr 30100 1200
+    const debit = entries.filter((e: any) => e.direction === 'debit').reduce((s: number, e: any) => s + e.amount, 0)
+    const credit = entries.filter((e: any) => e.direction === 'credit').reduce((s: number, e: any) => s + e.amount, 0)
+    expect(Math.round(debit * 100) / 100).toBe(Math.round(credit * 100) / 100)
   })
 
   it('DP-11: 事务内出错会整段回滚（不留下半套账户）', async () => {

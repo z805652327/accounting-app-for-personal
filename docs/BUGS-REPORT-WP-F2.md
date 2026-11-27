@@ -138,3 +138,27 @@ WP-F1 把应用锁从明文 `app_pin` 迁到 `app_pin_hash` + `app_pin_salt` 后
 ### 6.3 仓库根 `build-app.cjs`（未动，仅记录）
 
 `build-app.cjs` 会 `fs.writeFileSync('d:/accounting app/dist/index.html', ...)` 用设计预览页覆盖真产物，谁后跑谁赢。按要求**没有修改它**；本包最后一次验证动作是 `npx vite build`，所以当前 `dist/` 是真产物。若之后有人跑过 `build-app.cjs`，需重跑 `npx vite build` 恢复。
+
+---
+
+## 7. 追加：REVIEW-E 安全加固（task-10 / E-1）
+
+对应 `docs/REVIEW-E.md` 的 5 项（+2 项连带硬化）。改前状态即 REVIEW-E 的实测输出；改后由
+`src/__tests__/WF2-import-security.test.ts`（26 条）锁死。
+
+| # | 问题（REVIEW-E） | 改法 | 改后行为 |
+|---|---|---|---|
+| 1 | `amount=1e308` / `9e25` 落库成 `Infinity`；`NaN >= 0.005` 恒 false 绕过借贷平衡 | 新增 `checkAmount()`：有限、`>0`、`<= MAX_AMOUNT(1e12)`、`Math.round(n*100)` 必须是安全整数；`round2` 对非有限/溢出返回 `NaN`；平衡检查先判 `Number.isFinite(debit/credit)` 再判差值 | 上述输入整批拒绝、`0` 条写入；`1e12` 可正常导入 |
+| 2 | 两条交易共用同一 `id` → 分录按 `transactionId` 归组两次，100 → 700 | 预校验引入 `seenTxIds` / `seenEntryIds`，重复直接报「交易 id=N 重复」 | 整批拒绝，`transactions`/`journal_entries` 均 0 行 |
+| 3 | `amount=1` 配 1000 的分录能进库（列表 1 / 报表 1000） | 按类型强校验：`AMOUNT_EQUALS_DEBIT_TYPES`(11 类) 要求 `amount == Σdebit`；`investment_sell`/`asset_dispose` 只要求 `amount <= Σdebit`；`valuation_adjust` 的 amount 是目标市值，不参与 | 不一致整批拒绝；两类语义例外仍能导入自己的备份 |
+| 4 | CSV 公式注入（`=cmd|' /C calc'!A0`、`@SUM(1+1)`） | `excel-export.service.ts` 的 `escapeCsv()`：以 `= + - @ \t \r` 开头的文本单元格前置 `'`；金额列保持纯数值；日期列也走同一函数 | 注入单元格变成 `'=cmd|...`；`=1,2` → `"'=1,2"`；中文备注不受影响 |
+| 5 | 导出文件名未净化（`../`、引号、换行） | `sanitizeFilenameSegment()` + `sanitizeExtension()`：替换 `\ / : * ? " < > |` 与控制字符、折叠 `..`、去首尾点/空格/下划线、截断 80；`export.vue` 的日期先过 `YYYY-MM-DD` 白名单 | `../../../Users/Public/evil` → `transactions_Users_Public_evil_<timestamp>.csv`，无分隔符/`..`/换行 |
+| + | 恶意备份注入 `is_system=1` 科目，穿越「恢复出厂设置」 | `ensureBackupSubjects` 落库时强制 `is_system = 0`（系统科目只由 seed 产生） | 导入的科目 `is_system=0`，重置会清掉 |
+| + | 备份可塞 5000 个伪造科目/账户 | `MAX_IMPORT_SUBJECTS = 500`、`MAX_IMPORT_ACCOUNTS = 100`，超限整批拒绝 | 超限报「超过上限 N，拒绝导入」，`0` 条写入 |
+
+### 未纳入本次的 REVIEW-E 条目（不属本任务写作用域）
+
+- P0：应用锁不挡视图（`App.vue`）、落盘失败静默（`database/*`、全局 UI）—— 未改。
+- P1：PIN 单轮 SHA-256 可穷举、`readPinState` fail-open（`stores/security.ts`）—— 未改。
+- P1：Electron 裸 SQL 桥 / DevTools / CSP（`build/`、`electron/`）—— 属 task-11。
+- P2：`xmlEscape` 不清控制字符导致 XLSX 打不开 —— 在 `excel-export.service.ts` 内，但本轮 5 项未包含，未改（建议下一轮顺手补）。

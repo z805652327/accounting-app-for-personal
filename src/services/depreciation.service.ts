@@ -79,6 +79,12 @@ export class DepreciationService {
     )
   }
 
+  /**
+   * 新建折旧配置。
+   * 审查 C/P2（0 期退化）: `usefulMonths` 必须是正整数 —— 否则 `buildSchedule` 里的
+   * `Math.max(1, …)` 会把它退化成「1 期一次性提完全部原值」；同时拒绝
+   * `原值 <= 0`、`残值 < 0`、`残值 >= 原值`（这些配置会静默产 0 期待办，用户以为配置成功）。
+   */
   async create(config: {
     accountId: number
     assetName: string
@@ -88,13 +94,30 @@ export class DepreciationService {
     depreciationSubjectId: number
     startDate: string
   }): Promise<number> {
+    const originalValue = round2(config.originalValue)
+    const residualValue = round2(config.residualValue)
+    const usefulMonths = Number(config.usefulMonths)
+
+    if (!Number.isFinite(originalValue) || originalValue <= 0) {
+      throw new Error('资产原值必须大于 0')
+    }
+    if (!Number.isFinite(residualValue) || residualValue < 0) {
+      throw new Error('残值不能为负')
+    }
+    if (residualValue >= originalValue) {
+      throw new Error('残值必须小于原值')
+    }
+    if (!Number.isFinite(usefulMonths) || !Number.isInteger(usefulMonths) || usefulMonths <= 0) {
+      throw new Error('使用月数必须是大于 0 的整数')
+    }
+
     const startDate = localDateString(config.startDate) || todayStr()
     return this.db.insert(
       `INSERT INTO depreciation_configs
        (account_id, asset_name, original_value, residual_value, useful_months, method, depreciation_subject_id, start_date)
        VALUES (?, ?, ?, ?, ?, 'straight_line', ?, ?)`,
-      [config.accountId, config.assetName, round2(config.originalValue),
-       round2(config.residualValue), config.usefulMonths,
+      [config.accountId, config.assetName, originalValue,
+       residualValue, usefulMonths,
        config.depreciationSubjectId, startDate]
     )
   }
@@ -153,10 +176,14 @@ export class DepreciationService {
    * 分录必须自洽：`Dr 资产处置损益(50703) + Dr 累计折旧(151xx) = Cr 固定资产原值`。
    * 冲销额 = 原值 − 已提累计折旧（账面净值），残值只是备忘，不单独入账 ——
    * 旧实现用 `(原值 − 累计折旧) − 残值` 记损失，导致贷方比借方多出一个残值。
+   *
+   * 审查 C/P2（重复终止）: 入口守卫 `is_active` —— 对同一配置终止两次会二次冲销
+   * （固定资产贷穿成负数、处置损失翻倍）。
    */
   async terminate(id: number): Promise<void> {
     const config = await this.findById(id)
     if (!config) throw new Error('折旧配置不存在')
+    if (!config.isActive) throw new Error('该折旧配置已终止，不能重复终止')
 
     const originalValue = round2(config.originalValue)
     const accumulated = Math.min(await this.getAccumulatedDepreciation(config.accountId), originalValue)

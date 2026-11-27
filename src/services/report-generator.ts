@@ -57,9 +57,18 @@ export interface CashFlowStatement {
   financingInflows: { name: string; amount: number }[]
   financingOutflows: { name: string; amount: number }[]
   financingNet: number
+  /** 三大活动的分类净额合计（只统计被成功归类的现金流动） */
   netIncrease: number
+  /** 期初现金（真实余额，`entry_date < periodStart`） */
   openingCash: number
+  /** 期末现金（**真实余额**，`entry_date < periodEnd`，不是 opening + netIncrease 推算值） */
   closingCash: number
+  /**
+   * 未被分类的现金净变动 = `closingCash − openingCash − netIncrease`。
+   * 正常应为 0；非 0 说明有现金流动没进任何一类（例如内部转账、或尚未归类的新业务），
+   * 显式暴露出来，方便对账时定位，而不是让 closingCash 跟着一起错。
+   */
+  unclassifiedNet: number
 }
 
 interface SubjectRow {
@@ -117,6 +126,30 @@ const TX_TYPE_NAMES: Record<string, string> = {
   credit_card_spend: '信用卡消费', credit_card_repay: '信用卡还款',
   prepaid_amortize: '预付摊提', valuation_adjust: '估值调整',
   opening: '期初余额',
+}
+
+/** 一笔交易里"非现金腿"的画像，用来给转账判定方向（C-3） */
+interface CounterpartLegs {
+  category: 'operating' | 'investing' | 'financing' | null
+  subjectTypes: Set<string>
+  accountTypes: Set<string>
+  accountName: string | null
+}
+
+/**
+ * 转账该不该算现金流（C-3 的判断）：
+ * - 两端都是现金账户 → 内部搬运，净额 0，`null`（跳过，避免虚增分类合计）
+ * - 一端现金、另一端是**负债账户**（信用卡/借款）→ 这是还卡/还款，属**筹资**活动流出/流入
+ * - 一端现金、另一端是**资产账户**（投资、预付、固定资产）→ **投资**活动
+ * - 对方科目若配了 `cash_flow_category`（RG-05）以配置为准
+ */
+function classifyTransferLegs(legs?: CounterpartLegs): 'operating' | 'investing' | 'financing' | null {
+  if (!legs) return null
+  if (legs.category) return legs.category
+  if (legs.subjectTypes.has('liability') || legs.subjectTypes.has('equity')) return 'financing'
+  if (legs.subjectTypes.has('asset')) return 'investing'
+  if (legs.subjectTypes.has('income') || legs.subjectTypes.has('expense')) return 'operating'
+  return null
 }
 
 export class ReportGenerator {
@@ -456,7 +489,7 @@ export class ReportGenerator {
       return { period, operatingInflows: [], operatingOutflows: [], operatingNet: 0,
         investingInflows: [], investingOutflows: [], investingNet: 0,
         financingInflows: [], financingOutflows: [], financingNet: 0,
-        netIncrease: 0, openingCash: 0, closingCash: 0 }
+        netIncrease: 0, openingCash: 0, closingCash: 0, unclassifiedNet: 0 }
     }
 
     // Get all journal entries for cash accounts in the period (soft-deleted transactions excluded, RG-03)
@@ -480,23 +513,42 @@ export class ReportGenerator {
     )
 
     // RG-05: prefer the category configured on the subject of the *non-cash* leg.
-    interface CategoryRow { transactionId: number; cashFlowCategory: string | null }
+    // Also harvest the shape of those legs so `transfer` can be classified (C-3).
+    interface CategoryRow {
+      transactionId: number
+      cashFlowCategory: string | null
+      subjectType: string
+      accountType: string | null
+      accountName: string | null
+    }
     const categoryRows = await this.db.query<CategoryRow>(
-      `SELECT je.transaction_id, s.cash_flow_category
+      `SELECT je.transaction_id, s.cash_flow_category, s.subject_type,
+              a.account_type, a.name AS account_name
        FROM journal_entries je
        JOIN accounting_subjects s ON je.subject_id = s.id
        JOIN transactions t ON je.transaction_id = t.id
+       LEFT JOIN accounts a ON a.id = je.account_id
        WHERE t.is_deleted = 0
          AND je.entry_date >= ? AND je.entry_date < ?
-         AND s.cash_flow_category IS NOT NULL
          AND (je.account_id IS NULL OR je.account_id NOT IN (${placeholders}))`,
       [periodStart, periodEnd, ...cashAccountIds]
     )
     const categoryByTx = new Map<number, 'operating' | 'investing' | 'financing'>()
+    const counterpartByTx = new Map<number, CounterpartLegs>()
     for (const row of categoryRows) {
       const txId = Number(row.transactionId)
       const cat = row.cashFlowCategory as 'operating' | 'investing' | 'financing' | null
       if (cat && !categoryByTx.has(txId)) categoryByTx.set(txId, cat)
+
+      let legs = counterpartByTx.get(txId)
+      if (!legs) {
+        legs = { category: null, subjectTypes: new Set(), accountTypes: new Set(), accountName: null }
+        counterpartByTx.set(txId, legs)
+      }
+      if (cat && !legs.category) legs.category = cat
+      if (row.subjectType) legs.subjectTypes.add(row.subjectType)
+      if (row.accountType) legs.accountTypes.add(row.accountType)
+      if (!legs.accountName && row.accountName) legs.accountName = row.accountName
     }
 
     const operatingIn: { name: string; amount: number }[] = []
@@ -507,11 +559,17 @@ export class ReportGenerator {
     const financingOut: { name: string; amount: number }[] = []
 
     for (const e of entries) {
-      // Subject config wins; txType is only the fallback
-      const cfCat = categoryByTx.get(Number(e.transactionId)) ?? classifyCashFlow(e.txType)
-      if (!cfCat) continue // skip transfers, valuation, credit_card_spend
+      const txId = Number(e.transactionId)
+      // Subject config wins (RG-05) → 转账按对方腿判定 (C-3) → txType 兜底
+      const cfCat = categoryByTx.get(txId)
+        ?? (e.txType === 'transfer' ? classifyTransferLegs(counterpartByTx.get(txId)) : null)
+        ?? classifyCashFlow(e.txType)
+      if (!cfCat) continue // internal transfers, valuation, credit_card_spend
 
-      const item = { name: TX_TYPE_NAMES[e.txType] || e.txType, amount: e.amount }
+      const baseName = TX_TYPE_NAMES[e.txType] || e.txType
+      const cpName = counterpartByTx.get(txId)?.accountName
+      const name = e.txType === 'transfer' && cpName ? `${baseName}（${cpName}）` : baseName
+      const item = { name, amount: e.amount }
       const isInflow = e.direction === 'debit' // cash increases on debit
 
       if (cfCat === 'operating') {
@@ -531,15 +589,18 @@ export class ReportGenerator {
     const financingNet = round2(this.sum(financingIn) - this.sum(financingOut))
     const netIncrease = round2(operatingNet + investingNet + financingNet)
 
-    // Opening and closing cash balances
+    // 期初 / 期末现金都用现金账户的**真实余额**查（C-3）。
+    // closingCash 绝不能用 opening + netIncrease 推算：一旦有现金流动没进入分类
+    // （例如内部转账、新业务类型），推算值会与真实余额脱钩，还会让相邻月份对不上账。
     const openingCash = await this.getCashBalance(cashAccountIds, periodStart)
-    const closingCash = round2(openingCash + netIncrease)
+    const closingCash = await this.getCashBalance(cashAccountIds, periodEnd)
+    const unclassifiedNet = round2(closingCash - openingCash - netIncrease)
 
     return { period,
       operatingInflows: operatingIn, operatingOutflows: operatingOut, operatingNet,
       investingInflows: investingIn, investingOutflows: investingOut, investingNet,
       financingInflows: financingIn, financingOutflows: financingOut, financingNet,
-      netIncrease, openingCash, closingCash,
+      netIncrease, openingCash, closingCash, unclassifiedNet,
     }
   }
 

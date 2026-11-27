@@ -252,7 +252,8 @@ describe('WP-C 借贷平衡不变量', () => {
     )
     expect(after.length).toBe(1) // 旧行被删，只剩本交易的新批次
     expect(after[0].transactionId).toBe(tx.transactionId)
-    expect(round2(after[0].remainingCost)).toBe(1000)
+    // C-2①：模拟里已卖掉 4 股（10 → remaining 6），编辑后这 4 股不能被"复活"
+    expect(round2(after[0].remainingCost)).toBe(600)
   })
 
   it('A-18b 老批次仓位动过且候选不唯一 → 一行都不删，返回告警并留审计痕迹', async () => {
@@ -1025,5 +1026,210 @@ describe('WP-C 借贷平衡不变量', () => {
       [investSubject, investAccountId]
     )
     expect(round2(asset?.bal ?? 0)).toBe(12000)
+  })
+
+  // ================================================================
+  // REVIEW-C C-2①：编辑一笔「已部分卖出」的买入，卖掉的股份不能复活
+  // ================================================================
+  describe('C-2① 编辑已部分卖出的买入', () => {
+    const lotRows = async () => db.query<{ quantity: number; remainingQty: number; remainingCost: number }>(
+      'SELECT * FROM investment_lots WHERE l3_subject_id = ? AND remaining_qty > 0 ORDER BY id',
+      [investAccountId]
+    )
+    const assetBalance = async () => round2((await db.queryOne<{ bal: number | null }>(
+      `SELECT SUM(CASE WHEN je.direction = 'debit' THEN je.amount ELSE -je.amount END) as bal
+       FROM journal_entries je
+       JOIN transactions t ON t.id = je.transaction_id AND t.is_deleted = 0
+       WHERE je.subject_id = ? AND je.l3_subject_id = ?`,
+      [await resolve.id('12101'), investAccountId]
+    ))?.bal ?? 0)
+
+    it('买 100 → 卖 40 → 编辑买入 10000→12000：只剩 60 股，卖完后投资资产清零', async () => {
+      const investSubject = await resolve.id('12101')
+      const buy = await builder.process({
+        txType: 'investment_buy', txDate: '2026-03-01', amount: 10000,
+        subjectId: investSubject, accountId: checkingId,
+        l3SubjectId: investAccountId, quantity: 100, unitPrice: 100,
+      })
+      await builder.process({
+        txType: 'investment_sell', txDate: '2026-03-02', amount: 4000,
+        subjectId: investSubject, accountId: checkingId,
+        l3SubjectId: investAccountId, quantity: 40,
+      })
+      expect((await lotRows())[0].remainingQty).toBe(60)
+
+      await builder.update(buy.transactionId, {
+        txType: 'investment_buy', txDate: '2026-03-01', amount: 12000,
+        subjectId: investSubject, accountId: checkingId,
+        l3SubjectId: investAccountId, quantity: 100, unitPrice: 120,
+      })
+
+      const lots = await lotRows()
+      expect(lots.length).toBe(1)
+      expect(lots[0].quantity).toBe(100)
+      expect(lots[0].remainingQty).toBe(60)      // 旧代码复位成 100（40 股复活）
+      // 成本守恒：新金额 12000 − 已结转成本 4000 = 8000
+      // （按比例折算成 7200 会正好留下审查 C 抱怨的那 800，剩余股份卖完后永远挂在账上）
+      expect(round2(lots[0].remainingCost)).toBe(8000)
+
+      // 把剩下 60 股卖掉：结转成本 8000，收益 6000-8000 = -2000（亏损）
+      const sell = await builder.process({
+        txType: 'investment_sell', txDate: '2026-04-01', amount: 6000,
+        subjectId: investSubject, accountId: checkingId,
+        l3SubjectId: investAccountId, quantity: 60,
+      })
+      expect(Math.abs(debitOf(sell.entries) - creditOf(sell.entries))).toBeLessThan(0.005)
+      expect(await assetBalance()).toBe(0) // 旧代码残留 800
+      // 整仓累计损益 = 实收 10000 − 实付 12000 = -2000
+      const gainSubject = await resolve.id('40201')
+      const pnl = await db.queryOne<{ net: number | null }>(
+        `SELECT SUM(CASE WHEN je.direction = 'credit' THEN je.amount ELSE -je.amount END) as net
+         FROM journal_entries je
+         JOIN transactions t ON t.id = je.transaction_id AND t.is_deleted = 0
+         WHERE je.subject_id = ? AND je.l3_subject_id = ?`, [gainSubject, investAccountId])
+      expect(round2(pnl?.net ?? 0)).toBe(-2000)
+
+      const rest = await db.queryOne<{ q: number }>(
+        `SELECT SUM(remaining_qty) as q FROM investment_lots
+         WHERE l3_subject_id = ? AND remaining_qty > 0`, [investAccountId])
+      expect(round2(rest?.q ?? 0)).toBe(0)
+    })
+
+    it('新数量小于已卖数量时抛错，且不落库', async () => {
+      const investSubject = await resolve.id('12101')
+      const buy = await builder.process({
+        txType: 'investment_buy', txDate: '2026-03-01', amount: 10000,
+        subjectId: investSubject, accountId: checkingId,
+        l3SubjectId: investAccountId, quantity: 100, unitPrice: 100,
+      })
+      await builder.process({
+        txType: 'investment_sell', txDate: '2026-03-02', amount: 4000,
+        subjectId: investSubject, accountId: checkingId,
+        l3SubjectId: investAccountId, quantity: 40,
+      })
+
+      const beforeLots = await lotRows()
+      await expect(builder.update(buy.transactionId, {
+        txType: 'investment_buy', txDate: '2026-03-01', amount: 3000,
+        subjectId: investSubject, accountId: checkingId,
+        l3SubjectId: investAccountId, quantity: 30, unitPrice: 100,
+      })).rejects.toThrow(/小于已卖出数量/)
+
+      // 事务回滚：批次保持原样
+      const afterLots = await lotRows()
+      expect(afterLots.map(l => round2(l.remainingCost))).toEqual(beforeLots.map(l => round2(l.remainingCost)))
+    })
+  })
+
+  // ================================================================
+  // REVIEW-C C-2②：软删/恢复「投资卖出」→ 批次回补
+  // ================================================================
+  describe('C-2② 软删卖出后批次回补', () => {
+    // 账面持仓走 builder 的口径（把软删/恢复的卖出算进去）；物理行是延迟同步的缓存
+    const held = async () => builder.getInvestPosition(investAccountId)
+    const assetBalance = async () => round2((await db.queryOne<{ bal: number | null }>(
+      `SELECT SUM(CASE WHEN je.direction = 'debit' THEN je.amount ELSE -je.amount END) as bal
+       FROM journal_entries je
+       JOIN transactions t ON t.id = je.transaction_id AND t.is_deleted = 0
+       WHERE je.subject_id = ? AND je.l3_subject_id = ?`,
+      [await resolve.id('12101'), investAccountId]
+    ))?.bal ?? 0)
+
+    async function seed(): Promise<{ buyId: number; sellId: number }> {
+      const investSubject = await resolve.id('12101')
+      const buy = await builder.process({
+        txType: 'investment_buy', txDate: '2026-03-01', amount: 10000,
+        subjectId: investSubject, accountId: checkingId,
+        l3SubjectId: investAccountId, quantity: 100, unitPrice: 100,
+      })
+      const sell = await builder.process({
+        txType: 'investment_sell', txDate: '2026-03-02', amount: 4000,
+        subjectId: investSubject, accountId: checkingId,
+        l3SubjectId: investAccountId, quantity: 40,
+      })
+      return { buyId: buy.transactionId, sellId: sell.transactionId }
+    }
+
+    it('删掉卖出后可以卖出全部真实持仓（旧代码被拦「超过持仓」）', async () => {
+      const { sellId } = await seed()
+      expect((await held()).totalQty).toBe(60)
+
+      await txRepo.softDelete(sellId)
+
+      const sell = await builder.process({
+        txType: 'investment_sell', txDate: '2026-03-05', amount: 12000,
+        subjectId: await resolve.id('12101'), accountId: checkingId,
+        l3SubjectId: investAccountId, quantity: 100,
+      })
+      expect(Math.abs(debitOf(sell.entries) - creditOf(sell.entries))).toBeLessThan(0.005)
+      // 结转成本 = 10000（不是 6000），收益 2000
+      const investSubj = await resolve.id('12101')
+      const assetOut = sell.entries.find(e => e.direction === 'credit' && e.subjectId === investSubj)!
+      expect(round2(assetOut.amount)).toBe(10000)
+
+      expect(await assetBalance()).toBe(0)   // 不残留
+      expect((await held()).totalQty).toBe(0)
+    })
+
+    it('删掉卖出后部分卖出：持仓量/成本都按真实剩余算（落地补偿不留漂移）', async () => {
+      const { sellId } = await seed()
+      await txRepo.softDelete(sellId)
+
+      // 账面回到 100 股 / 10000；再卖 30 股 → 剩 70 股 / 7000
+      const sell = await builder.process({
+        txType: 'investment_sell', txDate: '2026-03-06', amount: 3000,
+        subjectId: await resolve.id('12101'), accountId: checkingId,
+        l3SubjectId: investAccountId, quantity: 30,
+      })
+      expect(Math.abs(debitOf(sell.entries) - creditOf(sell.entries))).toBeLessThan(0.005)
+
+      const left = await held()
+      expect(left.totalQty).toBe(70)
+      expect(left.totalCost).toBe(7000)
+      expect(await assetBalance()).toBe(7000)
+    })
+
+    it('删除后恢复卖出：持仓回到 60，且再卖 60 股能正常结转', async () => {
+      const { sellId } = await seed()
+      await txRepo.softDelete(sellId)
+      await txRepo.restore(sellId)
+
+      expect((await held()).totalQty).toBe(60)
+
+      const sell = await builder.process({
+        txType: 'investment_sell', txDate: '2026-03-07', amount: 6000,
+        subjectId: await resolve.id('12101'), accountId: checkingId,
+        l3SubjectId: investAccountId, quantity: 60,
+      })
+      expect(Math.abs(debitOf(sell.entries) - creditOf(sell.entries))).toBeLessThan(0.005)
+      expect(await assetBalance()).toBe(0)
+      expect((await held()).totalQty).toBe(0)
+    })
+
+    it('软删 → 部分卖出 → 恢复卖出（跨过落地补偿的完整状态机）仍然自洽', async () => {
+      const { sellId } = await seed()
+      await txRepo.softDelete(sellId)
+      await builder.process({
+        txType: 'investment_sell', txDate: '2026-03-08', amount: 6000,
+        subjectId: await resolve.id('12101'), accountId: checkingId,
+        l3SubjectId: investAccountId, quantity: 60,
+      })
+      // 此时持仓 40 股 / 4000
+      expect((await held()).totalQty).toBe(40)
+
+      // 恢复最初那笔 40 股卖出 → 持仓应扣回 40 → 0
+      await txRepo.restore(sellId)
+      const left = await held()
+      expect(left.totalQty).toBe(0)
+      expect(left.totalCost).toBe(0)
+      expect(await assetBalance()).toBe(0)
+
+      // 再卖 1 股必须被拦（账面确实没有持仓了）
+      await expect(builder.process({
+        txType: 'investment_sell', txDate: '2026-03-09', amount: 1,
+        subjectId: await resolve.id('12101'), accountId: checkingId,
+        l3SubjectId: investAccountId, quantity: 1,
+      })).rejects.toThrow(/没有可卖出的持仓/)
+    })
   })
 })

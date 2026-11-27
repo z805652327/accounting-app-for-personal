@@ -70,6 +70,11 @@ export class AmortizationService {
    * 否则落到 `entry_date` 后报表按字符串比较会永久归错月。
    * 审查 A/P2-1: 只返回到期日 <= now 的期次 —— 不再生成未来日期的待办/未来凭证。
    *
+   * 审查 C/P1（除不尽）: 每期金额改由 `periodAmount()` 产出 —— 理论月额 + **末期倒挤**，
+   * 保证 Σ各期 === 待摊总额，14100 能被摊平到 0。
+   * 审查 C/P1（编辑复位）: 已摊期数取「表内剩余期数」与「账本已落账期数」的较大值，
+   * 编辑后计划被重建、`remaining_periods` 被复位成全部期数时也不会把同一笔摊两遍。
+   *
    * @param now 可注入"今天"，默认本地当天（测试用）
    */
   async generatePendingItems(now: string = todayStr()): Promise<PendingItem[]> {
@@ -80,26 +85,29 @@ export class AmortizationService {
 
     for (const s of schedules) {
       if (!s.isActive) continue
-      if (!(s.remainingPeriods > 0)) continue
-      if (!(round2(s.amountPerPeriod) > 0)) continue
 
       const start = localDateString(s.startDate)
       if (!start) continue
 
+      const periods = Math.max(1, s.periods)
+      const doneCount = await this.effectiveDoneCount(s)
+      if (doneCount >= periods) continue
+
       const elapsed = monthsBetween(start, today)
-      const doneCount = Math.max(0, s.periods - s.remainingPeriods)
       if (elapsed <= doneCount) continue
 
       const label = await this.getScheduleLabel(s)
-      for (let i = doneCount; i < elapsed && i < s.periods; i++) {
+      for (let i = doneCount; i < elapsed && i < periods; i++) {
         const dueDate = addMonths(start, i + 1)
         if (dueDate > today) break      // P2-1: 未来期次不生成
+        const amount = this.periodAmount(s, i + 1)
+        if (!(amount > 0)) break        // 已摊满
         items.push({
           id: 0,
           itemType: 'amortization',
           referenceId: s.id,
           description: `摊销：${label}`,
-          amount: round2(s.amountPerPeriod),
+          amount,
           dueDate,                      // 10 字符
           isDone: false,
           createdAt: today,
@@ -113,6 +121,9 @@ export class AmortizationService {
    * DP-06: 摊销费用科目优先 50702（费用摊销），
    * 归集账户从 `accounts.subject_id` 取（`l3_subject_id` 是账户 id，不是科目 id）。
    * DP-05: 日期统一 10 字符。
+   *
+   * 审查 C/P1: 落账金额以**计划为准**（`periodAmount(nextPeriod)`，末期倒挤），
+   * 并再夹一次「14100 该归集账户的剩余余额」，杜绝把待摊费用摊成负数。
    */
   async executePending(item: PendingItem): Promise<void> {
     await this.resolve.preload()
@@ -121,14 +132,22 @@ export class AmortizationService {
     )
     if (!schedule) throw new Error('摊销计划不存在')
     if (!schedule.isActive) throw new Error('摊销计划已终止')
-    if (!(schedule.remainingPeriods > 0)) throw new Error('摊销计划已执行完毕')
 
-    const amount = round2(item.amount)
-    if (!(amount > 0)) throw new Error('摊销金额必须大于 0')
+    const periods = Math.max(1, schedule.periods)
+    const doneCount = await this.effectiveDoneCount(schedule)
+    if (doneCount >= periods) throw new Error('摊销计划已执行完毕')
 
     const entryDate = localDateString(item.dueDate)
     const l3AccountId = schedule.l3SubjectId ?? null
     const account = l3AccountId ? await this.getAccount(l3AccountId) : null
+
+    // 审查 C/P1：金额由计划推导（末期 = 应摊总额 − 已摊累计），不信任待办里的旧金额
+    let amount = this.periodAmount(schedule, doneCount + 1)
+    const remainingBalance = await this.prepaidBalance(l3AccountId)
+    if (remainingBalance !== null && amount > remainingBalance) {
+      amount = round2(Math.max(remainingBalance, 0))
+    }
+    if (!(amount > 0)) throw new Error('待摊费用已摊满，无需继续摊销')
 
     // DP-06: 摊销费用科目优先 50702；不存在时回落到 50101（不拿账户 id 当科目 id）
     const expenseSubjectId = (await this.resolve.optional(50702)) ?? (await this.resolve.id(50101))
@@ -155,17 +174,85 @@ export class AmortizationService {
         [txId, prepaidSubjectId, l3AccountId, amount, entryDate]
       )
 
+      // 用「已摊期数 + 1」回写剩余期数：即使历史 remaining_periods 被复位过也能自愈
+      const remaining = Math.max(periods - (doneCount + 1), 0)
       await this.db.execute(
         `UPDATE amortization_schedules
-         SET remaining_periods = MAX(remaining_periods - 1, 0),
-             is_active = CASE WHEN remaining_periods - 1 <= 0 THEN 0 ELSE is_active END
+         SET remaining_periods = ?,
+             is_active = CASE WHEN ? <= 0 THEN 0 ELSE is_active END
          WHERE id = ?`,
-        [schedule.id]
+        [remaining, remaining, schedule.id]
       )
     })
   }
 
   // ── 内部工具 ────────────────────────────────────────────────
+
+  /**
+   * 单期摊销额（与折旧 `buildSchedule()` 同一套口径）：
+   * 理论月额 = round2(total / periods)；**末期 = total − 月额×(期数−1)**，
+   * 于是 Σ各期 === total，14100 精确归零。
+   * @param period 1-based 期次
+   */
+  private periodAmount(schedule: AmortizationSchedule, period: number): number {
+    const periods = Math.max(1, schedule.periods)
+    const total = round2(schedule.totalAmount)
+    const monthly = round2(total / periods)
+    if (period >= periods) return round2(total - monthly * (periods - 1))
+    return monthly
+  }
+
+  /**
+   * 已摊期数 = max(表内口径, 账本口径)，上限 periods。
+   *
+   * 账本口径（14100 该归集账户的贷方分录期数）用来兜住「编辑预付摊提 → 旧计划被删、
+   * 新计划 remaining_periods 复位成全部期数」这条路径：分录还在，进度就不会被抹掉。
+   * 偏保守（同账户多计划时可能多算），宁可少摊也不把待摊费用摊成负数。
+   */
+  private async effectiveDoneCount(schedule: AmortizationSchedule): Promise<number> {
+    const periods = Math.max(1, schedule.periods)
+    const fromRow = Math.max(0, periods - Number(schedule.remainingPeriods ?? 0))
+    const fromLedger = await this.ledgerAmortizedPeriods(schedule)
+    return Math.min(periods, Math.max(fromRow, fromLedger))
+  }
+
+  /** 账本里已落账的摊销期数（14100 贷方分录，按计划起始日之后、去重日期计） */
+  private async ledgerAmortizedPeriods(schedule: AmortizationSchedule): Promise<number> {
+    if (!schedule.l3SubjectId) return 0
+    const start = localDateString(schedule.startDate)
+    if (!start) return 0
+    const row = await this.db.queryOne<{ cnt: number }>(
+      `SELECT COUNT(DISTINCT je.entry_date) as cnt
+       FROM journal_entries je
+       JOIN transactions t ON t.id = je.transaction_id AND t.is_deleted = 0
+       JOIN accounting_subjects s ON s.id = je.subject_id
+       WHERE je.l3_subject_id = ? AND je.direction = 'credit'
+         AND s.code LIKE '141%' AND je.entry_date >= ?`,
+      [schedule.l3SubjectId, start]
+    )
+    return Number(row?.cnt ?? 0)
+  }
+
+  /**
+   * 该归集账户上「待摊费用(141xx)」的剩余余额（debit − credit，排除软删除）。
+   *
+   * 只有存在**借方**（即真的预付过）时才做夹取：合成计划 / 历史数据没有预付借方，
+   * 这时返回 null，不参与夹取（否则摊销自身的贷方会被误判成"余额为负"）。
+   */
+  private async prepaidBalance(accountId: number | null): Promise<number | null> {
+    if (!accountId) return null
+    const row = await this.db.queryOne<{ debits: number; bal: number | null }>(
+      `SELECT SUM(CASE WHEN je.direction = 'debit' THEN 1 ELSE 0 END) as debits,
+              SUM(CASE WHEN je.direction = 'debit' THEN je.amount ELSE -je.amount END) as bal
+       FROM journal_entries je
+       JOIN transactions t ON t.id = je.transaction_id AND t.is_deleted = 0
+       JOIN accounting_subjects s ON s.id = je.subject_id
+       WHERE je.l3_subject_id = ? AND s.code LIKE '141%'`,
+      [accountId]
+    )
+    if (!row || Number(row.debits ?? 0) === 0) return null
+    return round2(row.bal ?? 0)
+  }
 
   private async getAccount(accountId: number): Promise<{ subjectId: number; name: string } | null> {
     return this.db.queryOne<{ subjectId: number; name: string }>(

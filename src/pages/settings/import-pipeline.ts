@@ -89,7 +89,57 @@ function isValidDateStr(v: unknown): boolean {
   return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d
 }
 
-const round2 = (n: number): number => Math.round(n * 100) / 100
+/**
+ * 金额收口到「分」。**非有限数 / 溢出/ 超出安全整数一律返回 NaN**，
+ * 由调用方按「非法金额」拒绝——绝不能像 `Math.round(n*100)/100` 那样把
+ * 1e308 变成 Infinity 再静默写入（REVIEW-E P1）。
+ */
+const round2 = (n: number): number => {
+  if (!Number.isFinite(n)) return NaN
+  const cents = Math.round(n * 100)
+  if (!Number.isSafeInteger(cents)) return NaN
+  return cents / 100
+}
+
+/**
+ * 会计上界：单笔 1 万亿元。
+ * 理由：`round2` 需要 `n*100` 落在安全整数内（1e12*100 = 1e14 < 2^53≈9e15），
+ * 且任何个人账本都不会有单笔万亿的金额；超过它就是「数据异常」而不是业务场景。
+ */
+export const MAX_AMOUNT = 1e12
+
+/** 单笔金额校验：有限、> 0、≤ MAX_AMOUNT、能安全收口到分。 */
+export function checkAmount(raw: unknown): { ok: boolean; value: number; message?: string } {
+  const n = toNum(raw)
+  if (!Number.isFinite(n)) return { ok: false, value: NaN, message: '必须是有效数字（不是 NaN/Infinity）' }
+  if (n <= 0) return { ok: false, value: NaN, message: '必须大于 0' }
+  if (n > MAX_AMOUNT) return { ok: false, value: NaN, message: `超出允许范围（单笔 ≤ ${MAX_AMOUNT.toExponential(0)}）` }
+  const cents = Math.round(n * 100)
+  if (!Number.isSafeInteger(cents)) return { ok: false, value: NaN, message: '超出可精确表示的范围' }
+  return { ok: true, value: cents / 100 }
+}
+
+/** 备份可携带的依赖实体上限（REVIEW-E P1：5000 条伪造科目能一次性塞满科目树）。 */
+export const MAX_IMPORT_SUBJECTS = 500
+export const MAX_IMPORT_ACCOUNTS = 100
+
+/**
+ * `transactions.amount` 在语义上就等于「借方合计」的类型（`JournalEntryBuilder.semanticAmount`）。
+ * 对这些类型强校验 `amount == Σdebit`：报表走分录、列表走 amount，两者必须一致。
+ */
+export const AMOUNT_EQUALS_DEBIT_TYPES = new Set([
+  'income', 'expense', 'transfer', 'salary', 'investment_buy',
+  'loan_receive', 'loan_repay', 'prepaid_amortize', 'asset_purchase',
+  'credit_card_spend', 'credit_card_repay',
+])
+
+/**
+ * 金额语义与借方合计不同、但借方合计必然 ≥ amount 的类型：
+ *   - `investment_sell`：amount = 实收；借方含实收 + 储备回冲 + 处置损失
+ *   - `asset_dispose`：amount = 处置收入；借方含收入 + 累计折旧 + 损失
+ * 对它们只做 `amount ≤ Σdebit` 的单向校验（否则自己的备份都导不回来）。
+ */
+export const AMOUNT_AT_MOST_DEBIT_TYPES = new Set(['investment_sell', 'asset_dispose'])
 
 /** 同时接受 camelCase（当前导出）与 snake_case（更早的备份）。 */
 function pick(obj: any, camel: string, snake: string): any {
@@ -193,7 +243,6 @@ export async function ensureBackupSubjects(
       const parentBackupId = toNum(pick(s, 'parentId', 'parent_id'))
       const parentCode = Number.isFinite(parentBackupId) ? idToCode.get(parentBackupId) : undefined
       const parentTargetId = parentCode ? (codeMap.get(parentCode) ?? null) : null
-      const isSystem = pick(s, 'isSystem', 'is_system')
       const isActive = pick(s, 'isActive', 'is_active')
       targetId = await db.insert(
         `INSERT INTO accounting_subjects
@@ -207,7 +256,9 @@ export async function ensureBackupSubjects(
           String(pick(s, 'subjectType', 'subject_type') ?? 'asset'),
           pick(s, 'expenseType', 'expense_type') ?? null,
           pick(s, 'cashFlowCategory', 'cash_flow_category') ?? null,
-          isSystem === undefined || isSystem === null ? 0 : (Number(isSystem) ? 1 : 0),
+          // REVIEW-E P1：系统科目只能由 seed 产生。备份里写的 is_system 一律忽略并强制 0，
+          // 否则恶意备份能塞 is_system=1 的科目，连「恢复出厂设置」都清不掉它。
+          0,
           isActive === undefined || isActive === null ? 1 : (Number(isActive) ? 1 : 0),
           Number.isFinite(toNum(pick(s, 'sortOrder', 'sort_order'))) ? toNum(pick(s, 'sortOrder', 'sort_order')) : 0,
         ]
@@ -445,6 +496,25 @@ export function preflightImport(args: PreflightArgs): PreflightResult {
   const subjectCodeResolvable = (code: string) =>
     lookups.subjectCodeToId.has(code) || backupSubjectCodes.has(code)
 
+  /** 交易 id 唯一性（REVIEW-E P1：两条交易共用同一 id 会让分录被写两遍，100→700） */
+  const seenTxIds = new Set<number>()
+  /** 分录 id 唯一性 */
+  const seenEntryIds = new Set<number>()
+
+  // ---- 依赖段条数上限（REVIEW-E P1：5000 个伪造科目能一次性塞满科目树）----
+  if (deps.subjects.length > MAX_IMPORT_SUBJECTS) {
+    issues.push({
+      row: -1,
+      message: `备份科目段有 ${deps.subjects.length} 条，超过上限 ${MAX_IMPORT_SUBJECTS}，拒绝导入`,
+    })
+  }
+  if (deps.accounts.length > MAX_IMPORT_ACCOUNTS) {
+    issues.push({
+      row: -1,
+      message: `备份账户段有 ${deps.accounts.length} 条，超过上限 ${MAX_IMPORT_ACCOUNTS}，拒绝导入`,
+    })
+  }
+
   data.transactions.forEach((tx: any, i: number) => {
     const label = `第 ${i + 1} 条交易`
     if (!tx || typeof tx !== 'object') {
@@ -453,7 +523,8 @@ export function preflightImport(args: PreflightArgs): PreflightResult {
     }
 
     const txDate = pick(tx, 'txDate', 'tx_date')
-    const amount = toNum(pick(tx, 'amount', 'amount'))
+    const rawAmount = pick(tx, 'amount', 'amount')
+    const amount = toNum(rawAmount)
     const note = pick(tx, 'note', 'note') || ''
     const fp = fingerprint(tx)
 
@@ -467,8 +538,20 @@ export function preflightImport(args: PreflightArgs): PreflightResult {
     if (!isValidDateStr(txDate)) {
       rowIssues.push('txDate 必须是有效的 YYYY-MM-DD')
     }
-    if (!Number.isFinite(amount) || amount <= 0) {
-      rowIssues.push('amount 必须是大于 0 的有效数字')
+    // 金额：有限、>0、≤1e12（1e308 会被 SQLite 存成 Infinity，导出后是 null，备份链断掉）
+    const amtCheck = checkAmount(rawAmount)
+    if (!amtCheck.ok) {
+      rowIssues.push(`amount ${amtCheck.message}`)
+    }
+
+    // ---- 交易 id 唯一性 ----
+    const txIdRaw = toNum(pick(tx, 'id', 'id'))
+    if (Number.isFinite(txIdRaw)) {
+      if (seenTxIds.has(txIdRaw)) {
+        rowIssues.push(`交易 id=${txIdRaw} 在备份里重复（会导致分录被重复写入）`)
+      } else {
+        seenTxIds.add(txIdRaw)
+      }
     }
 
     // ---- 科目外键：不再允许 subjectId || 0 落成 subject_id=0 ----
@@ -532,10 +615,12 @@ export function preflightImport(args: PreflightArgs): PreflightResult {
     } else {
       let debit = 0
       let credit = 0
+      let entryAmountInvalid = false
       txEntries.forEach((je, k) => {
         const label2 = `${label} 分录取第 ${k + 1} 行`
         const direction = pick(je, 'direction', 'direction')
-        const jeAmount = toNum(pick(je, 'amount', 'amount'))
+        const jeAmountCheck = checkAmount(pick(je, 'amount', 'amount'))
+        const jeAmount = jeAmountCheck.value
         const entryDate = pick(je, 'entryDate', 'entry_date') || txDate
         let jeSubjectId = toNum(pick(je, 'subjectId', 'subject_id'))
         const jeSubjectCode = pick(je, 'subjectCode', 'subject_code')
@@ -543,11 +628,21 @@ export function preflightImport(args: PreflightArgs): PreflightResult {
         if (direction !== 'debit' && direction !== 'credit') {
           rowIssues.push(`${label2}：direction 必须是 debit/credit`)
         }
-        if (!Number.isFinite(jeAmount) || jeAmount <= 0) {
-          rowIssues.push(`${label2}：amount 必须是大于 0 的有效数字`)
+        if (!jeAmountCheck.ok) {
+          entryAmountInvalid = true
+          rowIssues.push(`${label2}：amount ${jeAmountCheck.message}`)
         }
         if (!isValidDateStr(entryDate)) {
           rowIssues.push(`${label2}：entryDate 必须是有效的 YYYY-MM-DD`)
+        }
+        // 分录 id 唯一性（同一 id 出现两次 = 同一行钱被记两遍）
+        const jeId = toNum(pick(je, 'id', 'id'))
+        if (Number.isFinite(jeId)) {
+          if (seenEntryIds.has(jeId)) {
+            rowIssues.push(`${label2}：分录 id=${jeId} 在备份里重复`)
+          } else {
+            seenEntryIds.add(jeId)
+          }
         }
         if (!Number.isFinite(jeSubjectId) || jeSubjectId <= 0) {
           if (jeSubjectCode && subjectCodeResolvable(String(jeSubjectCode))) {
@@ -580,13 +675,46 @@ export function preflightImport(args: PreflightArgs): PreflightResult {
             return Number.isFinite(l3) && l3 > 0 ? l3 : null
           })(),
           direction,
-          amount: round2(jeAmount),
+          amount: Number.isFinite(jeAmount) ? jeAmount : NaN,
           entryDate,
         })
       })
 
-      if (entries.length >= 2 && Math.abs(round2(debit) - round2(credit)) >= 0.005) {
-        rowIssues.push(`分录借贷不平：借方 ${round2(debit).toFixed(2)} ≠ 贷方 ${round2(credit).toFixed(2)}`)
+      // ---- 借贷平衡 + 交易金额一致性（两项都必须在「有限」前提下判断）----
+      // 旧实现 `Math.abs(Infinity - Infinity) >= 0.005` → NaN >= 0.005 → false，
+      // 于是 Infinity/NaN 金额直接绕过平衡检查（REVIEW-E P1）。
+      if (!entryAmountInvalid && Number.isFinite(debit) && Number.isFinite(credit)) {
+        const dr = round2(debit)
+        const cr = round2(credit)
+        if (entries.length < 2) {
+          rowIssues.push('分录行数不足：至少需要借贷两行')
+        } else if (!Number.isFinite(dr) || !Number.isFinite(cr)) {
+          rowIssues.push('分录金额合计超出可精确表示的范围')
+        } else if (Math.abs(dr - cr) >= 0.005) {
+          rowIssues.push(`分录借贷不平：借方 ${dr.toFixed(2)} ≠ 贷方 ${cr.toFixed(2)}`)
+        } else {
+          // 报表走分录、列表走 transactions.amount；两者必须一致，否则永久错账。
+          // 注意：`investment_sell` / `asset_dispose` 的 amount 语义与借方合计不同
+          // （分别为「实收」「处置收入」，借方还含储备回冲/累计折旧/损失），
+          // `valuation_adjust` 的 amount 是目标市值 —— 这三类按类型规则单独处理。
+          const txAmount = round2(amount)
+          const typeKey = String(txType)
+          if (!Number.isFinite(txAmount)) {
+            rowIssues.push('交易金额超出可精确表示的范围')
+          } else if (AMOUNT_EQUALS_DEBIT_TYPES.has(typeKey)) {
+            if (Math.abs(dr - txAmount) >= 0.005) {
+              rowIssues.push(
+                `交易金额 ${txAmount.toFixed(2)} 与分录借方合计 ${dr.toFixed(2)} 不一致`
+              )
+            }
+          } else if (AMOUNT_AT_MOST_DEBIT_TYPES.has(typeKey)) {
+            if (txAmount > dr + 0.005) {
+              rowIssues.push(
+                `交易金额 ${txAmount.toFixed(2)} 大于分录借方合计 ${dr.toFixed(2)}`
+              )
+            }
+          }
+        }
       }
     }
 
@@ -616,7 +744,7 @@ export function preflightImport(args: PreflightArgs): PreflightResult {
       tx: {
         txType: txType as any,
         txDate,
-        amount: round2(amount),
+        amount: amtCheck.ok ? amtCheck.value : round2(amount),
         subjectId: Number.isFinite(subjectId) && subjectId > 0 ? subjectId : 0,
         subjectCode: subjectCode ? String(subjectCode) : null,
         l3SubjectId: Number.isFinite(l3SubjectId) && l3SubjectId > 0 ? l3SubjectId : null,

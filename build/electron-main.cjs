@@ -1,11 +1,32 @@
-const { app, BrowserWindow, ipcMain, dialog, Menu } = require('electron')
+const { app, BrowserWindow, ipcMain, dialog, Menu, protocol, session } = require('electron')
 const path = require('path')
 const fs = require('fs')
+const { createGuard } = require('./sql-guard.cjs')
 
 const isDev = !app.isPackaged
 let dbPath = ''
 let db = null
 let inTransaction = false
+
+// ---------------------------------------------------------------------------
+// REVIEW-E 的 P1：「preload 把任意 SQL 暴露给渲染进程」。
+// 语句分类 / DDL-PRAGMA 白名单 / PIN 键保护 / 只读模式全部在 build/sql-guard.cjs，
+// 那边是纯函数，可以被单测直接打（src/__tests__/WG-electron-guard.test.ts）。
+// ---------------------------------------------------------------------------
+const guard = createGuard({ enforce: true })
+
+function guardedCheck(sql, params, channel) {
+  try {
+    return guard.check(sql, params, channel)
+  } catch (err) {
+    // GuardError 的 message 已经带 `[CODE] ` 前缀（渲染端只能看到 message，
+    // IPC 结构化克隆会丢掉自定义属性）；这里补一个 code 供主进程内部判断。
+    const code = (err && err.code) || 'GUARD_ERROR'
+    const e = new Error(err && err.message ? err.message : String(err))
+    e.code = code
+    throw e
+  }
+}
 
 /**
  * sql.js 的 `db.export()` 内部是 close+reopen：执行后**所有 per-connection PRAGMA 归零**
@@ -47,7 +68,8 @@ function saveDatabase() {
 // ---- IPC handlers ----
 
 ipcMain.handle('db-execute', (_, sql, params) => {
-  const s = sql.trim().toUpperCase()
+  guardedCheck(sql, params, 'execute')
+  const s = String(sql).trim().toUpperCase()
   if (s === 'BEGIN') inTransaction = true
   else if (s === 'COMMIT' || s === 'ROLLBACK') inTransaction = false
   db.run(sql, params)
@@ -55,6 +77,7 @@ ipcMain.handle('db-execute', (_, sql, params) => {
 })
 
 ipcMain.handle('db-query', (_, sql, params) => {
+  guardedCheck(sql, params, 'query')
   const stmt = db.prepare(sql)
   if (params) stmt.bind(params)
   const results = []
@@ -73,6 +96,7 @@ ipcMain.handle('db-query', (_, sql, params) => {
 })
 
 ipcMain.handle('db-insert', (_, sql, params) => {
+  guardedCheck(sql, params, 'insert')
   let stmt
   try {
     stmt = db.prepare(sql)
@@ -90,6 +114,25 @@ ipcMain.handle('db-insert', (_, sql, params) => {
   } finally {
     if (stmt) stmt.free()
   }
+})
+
+/**
+ * 应用锁状态（REVIEW-E P1 的只读模式）。锁定期间：
+ *   · 任何写操作拒绝
+ *   · SELECT 只允许 app_settings（应用锁校验需要）
+ *   · 任何 DDL 拒绝
+ * 默认 false（unlocked），所以不改变现有行为；渲染端在 PIN 闸门前后各调一次即可。
+ */
+ipcMain.handle('db-lock-state', (_, locked) => {
+  // 只接受 boolean：无参调用 = 读取当前状态（绝不因为 undefined 而意外解锁）
+  if (typeof locked === 'boolean') return guard.setLocked(locked)
+  return guard.isLocked()
+})
+
+/** schema/migrations 跑完之后调用，永久关闭运行期 DDL 窗口 */
+ipcMain.handle('db-bootstrap-complete', () => {
+  guard.closeDdlWindow()
+  return { ddlWindowOpen: guard.isDdlWindowOpen(), locked: guard.isLocked() }
 })
 
 ipcMain.handle('get-db-path', () => dbPath)
@@ -146,7 +189,8 @@ function setChineseMenu() {
       submenu: [
         { label: '重新加载', role: 'reload' },
         { label: '强制重新加载', role: 'forceReload' },
-        { label: '开发者工具', role: 'toggleDevTools' },
+        // REVIEW-E P1：生产构建菜单里不能有「开发者工具」——它是渲染进程拿到整库的现成入口。
+        ...(isDev ? [{ label: '开发者工具', role: 'toggleDevTools' }] : []),
         { type: 'separator' },
         { label: '放大', role: 'zoomIn' },
         { label: '缩小', role: 'zoomOut' },
@@ -174,7 +218,105 @@ function setChineseMenu() {
 // BF-01 (P0): 渲染进程入口的唯一事实源。
 // 真正的构建产物是 <repo>/dist/index.html；历史上的 dist/build/h5/index.html 是上一代
 // uni-app 的遗留路径，从来没有被 vite 生成过 → loadFile 会直接抛 ERR_FILE_NOT_FOUND。
+const DIST_DIR = path.join(__dirname, '..', 'dist')
+// 保留完整的字面量拼接：Lead 的代码级验收（acceptance-original-p0.test.ts）以此为证据
 const INDEX_HTML = path.join(__dirname, '..', 'dist', 'index.html')
+
+// ---------------------------------------------------------------------------
+// REVIEW-E P1：生产构建原来完全没有 CSP（Electron 会打「Insecure Content-Security-Policy」警告）。
+// file:// 加载时 webRequest 拿不到响应头，没法注 CSP，所以生产环境改用自定义标准协议
+// finbook://app/ 提供 dist/ 静态资源，响应头里带 CSP；失败则回落 file://（BF-01 的路径不变）。
+// ---------------------------------------------------------------------------
+const APP_SCHEME = 'finbook'
+const APP_ORIGIN = `${APP_SCHEME}://app`
+
+const CSP = [
+  "default-src 'self'",
+  // index.html 里有内联的 splash/字体兜底脚本，Element Plus 也往 <head> 注样式
+  "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'", // sql.js 需要 wasm-unsafe-eval
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data:",
+  "font-src 'self' data: https://fonts.gstatic.com",
+  "connect-src 'self' https://fonts.googleapis.com https://fonts.gstatic.com",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "form-action 'none'",
+  "frame-ancestors 'none'",
+].join('; ')
+
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.wasm': 'application/wasm',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf',
+}
+
+/** 把 finbook://app/<path> 映射到 dist/<path>，并挡住 ../ 穿越 */
+function resolveDistAsset(requestUrl) {
+  let url
+  try {
+    url = new URL(requestUrl)
+  } catch {
+    return null
+  }
+  let rel = decodeURIComponent(url.pathname || '/')
+  if (!rel || rel === '/') rel = '/index.html'
+  const cleaned = path.normalize(rel).replace(/^[/\\]+/, '')
+  const root = path.resolve(DIST_DIR)
+  const abs = path.resolve(root, cleaned)
+  if (abs !== root && !abs.startsWith(root + path.sep)) return null
+  return abs
+}
+
+function registerAppProtocol() {
+  protocol.handle(APP_SCHEME, async (request) => {
+    const filePath = resolveDistAsset(request.url)
+    const baseHeaders = { 'Content-Security-Policy': CSP, 'X-Content-Type-Options': 'nosniff' }
+    if (!filePath) {
+      return new Response('Forbidden', { status: 403, headers: { ...baseHeaders, 'content-type': 'text/plain' } })
+    }
+    try {
+      const body = await fs.promises.readFile(filePath)
+      const mime = MIME_TYPES[path.extname(filePath).toLowerCase()] || 'application/octet-stream'
+      return new Response(body, { status: 200, headers: { ...baseHeaders, 'content-type': mime } })
+    } catch {
+      return new Response(`Not Found: ${path.basename(filePath)}`, {
+        status: 404,
+        headers: { ...baseHeaders, 'content-type': 'text/plain' },
+      })
+    }
+  })
+}
+
+// 自定义协议必须在 app ready 之前注册为 privileged（standard + secure → 相对路径、wasm、fetch 都正常）
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: APP_SCHEME,
+    privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true },
+  },
+])
+
+/** 生产环境再给 http(s) 响应补一层 CSP（dev server 要 HMR，不加） */
+function installHttpCsp() {
+  if (isDev) return
+  session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+    const headers = Object.assign({}, details.responseHeaders)
+    headers['Content-Security-Policy'] = [CSP]
+    callback({ responseHeaders: headers })
+  })
+}
 
 // ---- Window ----
 
@@ -197,6 +339,9 @@ async function createWindow() {
       preload: path.join(__dirname, '..', 'electron', 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
+      // REVIEW-E P1：生产环境彻底关掉 DevTools（菜单项也已按 isDev 条件移除）
+      devTools: isDev,
+      sandbox: true,
     }
   })
 
@@ -212,11 +357,26 @@ async function createWindow() {
     if (!fs.existsSync(INDEX_HTML)) {
       console.error(`[FinBook] 找不到渲染进程入口: ${INDEX_HTML}\n先执行 npx vite build 生成 dist/index.html`)
     }
-    await win.loadFile(INDEX_HTML)
+    let loaded = false
+    try {
+      await win.loadURL(`${APP_ORIGIN}/index.html`)
+      loaded = true
+    } catch (err) {
+      console.warn('[FinBook] finbook:// 协议加载失败，回落 file://：', err && err.message)
+    }
+    if (!loaded) {
+      await win.loadFile(INDEX_HTML)
+    }
   }
 }
 
 app.whenReady().then(() => {
+  try {
+    registerAppProtocol()
+  } catch (err) {
+    console.warn('[FinBook] 注册 finbook:// 协议失败，回落 file://：', err && err.message)
+  }
+  installHttpCsp()
   setChineseMenu()
   createWindow()
 })
