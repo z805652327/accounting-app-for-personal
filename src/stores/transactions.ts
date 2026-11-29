@@ -77,7 +77,11 @@ export const useTransactionStore = defineStore('transactions', () => {
     // 分录重建 + tag 重写同样必须原子：先删 tag 再插，中途失败会丢标签
     const { warnings } = await atomic(db, async () => {
       const updated = await builder.update(id, input)
-      if (input.tagIds) {
+      // D5：只有**显式传了** tagIds 才重写标签。
+      // 「未传」= 调用方不关心标签（如某些批量入口）→ 保持原样；
+      // 「传空数组」= 用户清空了标签 → DELETE 后不再插入。
+      // 旧实现用 `if (input.tagIds)`，配合编辑页没回填 tagIds 的 bug，会把已有标签全删掉。
+      if (input.tagIds !== undefined) {
         await db.execute('DELETE FROM transaction_tags WHERE transaction_id = ?', [id])
         for (const tagId of input.tagIds) {
           await db.execute(

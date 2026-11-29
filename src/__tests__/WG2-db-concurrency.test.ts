@@ -228,22 +228,50 @@ describe('BF-11 ③：串行化 —— createLock 让「读—改—写」不丢
   })
 })
 
-describe('BF-11 ④：0 字节文件既不当"老库"，也不允许覆盖真实账本', () => {
-  it('loadBytes：文件不存在 → null；0 字节 → null；正常库 → 字节', async () => {
+describe('BF-11 ④：账本文件读不出来时 fail-closed（不清库、不落盘）', () => {
+  it('loadBytes：不存在 → null；0 字节 → 抛 ELEDGEREMPTY；正常库 → 字节', async () => {
     const dir = tempDir('zero')
     const dbPath = resolve(dir, 'accounting.db')
     const io = createDbIo({ dbPath })
     try {
-      expect(io.loadBytes(), '全新库').toBeNull()
+      expect(io.loadBytes(), '文件真的不存在 = 全新库，唯一允许返回 null 的情况').toBeNull()
 
+      // R2-02（wp-b 落地的 fail-closed 契约）：0 字节**不再**当全新库，
+      // 而是抛 ELEDGEREMPTY —— 否则「读到空文件 → 新建空库 → 第一次落盘覆盖真账本」。
       writeFileSync(dbPath, Buffer.alloc(0))
-      expect(io.loadBytes(), '0 字节文件必须当全新库处理（否则 init 会拿到空字节构造出空库）').toBeNull()
+      let err: (Error & { code?: string }) | null = null
+      try {
+        io.loadBytes()
+      } catch (e) {
+        err = e as Error & { code?: string }
+      }
+      expect(err, '0 字节必须抛错，不能静默返回 null').not.toBeNull()
+      expect(err!.code).toBe('ELEDGEREMPTY')
+      expect(err!.message).toMatch(/账本文件为空|已停止启动/)
 
+      // 正常库仍然照常读出
       const snapshot = await makeSnapshot(5)
       io.writeAtomic(snapshot)
       const loaded = io.loadBytes()
       expect(loaded).not.toBeNull()
       expect((await inspect(loaded!)).tagRows).toBe(5)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('loadBytes：目标路径是目录/不可读时也抛错，而不是当全新库', () => {
+    const dir = tempDir('notfile')
+    try {
+      const io = createDbIo({ dbPath: dir }) // 传一个目录
+      let err: (Error & { code?: string }) | null = null
+      try {
+        io.loadBytes()
+      } catch (e) {
+        err = e as Error & { code?: string }
+      }
+      expect(err, '目录不是账本文件，必须拒绝').not.toBeNull()
+      expect(err!.code).toBe('ENOTFILE')
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

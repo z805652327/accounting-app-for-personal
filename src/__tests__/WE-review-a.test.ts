@@ -7,7 +7,7 @@
  * P2-3：`setup` 在「资产 = 负债」（净资产 0）时 `isSetupComplete()` 永远 false
  * P2-4：期初余额被现金流量表算成「经营活动流入」
  */
-import { describe, it, expect, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { TestDatabase } from './setup'
 import { DepreciationService } from '@/services/depreciation.service'
 import { AmortizationService } from '@/services/amortization.service'
@@ -34,6 +34,11 @@ describe('审查 A · P1 折旧改期不会把累计折旧折过可折旧基数'
   let accountId: number
 
   beforeEach(async () => {
+    // 时钟无关（R6）：这些用例依赖「本月这一期尚未到期」，而折旧的到期日是**月末**
+    // （addMonths 取目标月最后一天）。在真实时钟下，走进 11-30 这天时本月就到期了 →
+    // 待办会多出一期，断言全部漂移。钉到月中，让"本期未到期"这个前提恒成立。
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date(2026, 10, 15, 10, 0, 0)) // 2026-11-15（月中）
     db = new TestDatabase()
     await db.init()
     svc = new DepreciationService(db)
@@ -48,7 +53,10 @@ describe('审查 A · P1 折旧改期不会把累计折旧折过可折旧基数'
     })
   })
 
-  afterEach(async () => { await db.close() })
+  afterEach(async () => {
+    await db.close()
+    vi.useRealTimers() // 别污染同文件其它 describe
+  })
 
   it('12 期已提 10 期后改成 36 期：累计折旧恰好等于 原值 − 残值，且永不超过', async () => {
     // 原值 12000 / 残值 0 / 12 期，11 个月前开始（本月这一期还没到期）
@@ -113,6 +121,41 @@ describe('审查 A · P1 折旧改期不会把累计折旧折过可折旧基数'
     const accumulated = await svc.getAccumulatedDepreciation(account2)
     expect(accumulated).toBe(10800)          // 12000 - 1200
     expect(accumulated).toBeLessThanOrEqual(10800)
+  })
+
+  it('【锁定期末行为】月末当天本月这一期到期，因此比月中多 1 期（不是重复计提）', async () => {
+    const cfgId = await svc.create({
+      accountId, assetName: '机房设备',
+      originalValue: 12000, residualValue: 0, usefulMonths: 12,
+      depreciationSubjectId: await resolve.id('15103'),
+      startDate: monthsAgo(11, 1),      // 冻结在 11-15 → 2025-12-01 起
+    })
+
+    // 月中：本期（11-30 到期）尚未到期 → 10 期
+    const midMonth = (await pending.generateAll()).filter(i => i.itemType === 'depreciation')
+    expect(midMonth.length).toBe(10)
+    expect(midMonth.some(i => i.dueDate === '2026-11-30')).toBe(false)
+
+    // 走到月末当天：本期到期 → 11 期；多出来的那一期 dueDate 恰是当天
+    vi.setSystemTime(new Date(2026, 10, 30, 10, 0, 0))
+    const monthEnd = (await pending.generateAll()).filter(i => i.itemType === 'depreciation')
+    expect(monthEnd.length).toBe(midMonth.length + 1)
+
+    const extra = monthEnd.filter(i => !midMonth.some(m => m.dueDate === i.dueDate))
+    expect(extra.length).toBe(1)
+    expect(extra[0].dueDate).toBe('2026-11-30')
+    expect(extra[0].amount).toBe(1000)
+
+    // 所有到期日互不相同（不是同一期被生成两次）
+    const dates = monthEnd.map(i => i.dueDate)
+    expect(new Set(dates).size).toBe(dates.length)
+
+    // 全部入账后累计折旧仍不超过可折旧基数
+    for (const item of monthEnd) await pending.execute(item)
+    const accumulated = await svc.getAccumulatedDepreciation(accountId)
+    expect(accumulated).toBe(11000)
+    expect(accumulated).toBeLessThanOrEqual(12000)
+    void cfgId
   })
 
   it('executePending 拒绝超过剩余可折旧额的金额（脏待办不会把净值折穿）', async () => {

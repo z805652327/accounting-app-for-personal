@@ -1,6 +1,16 @@
 import type { IDatabase } from '@/database'
 import type { Transaction, JournalEntry } from '@/types'
 
+/** `transactions.source` 的中文名 —— 只用于错误提示（仓库层不依赖 UI 文案表） */
+const SYSTEM_SOURCE_LABELS: Record<string, string> = {
+  opening: '期初建账',
+  year_end_close: '年末结账',
+  depreciation: '折旧计提',
+  amortization: '摊销',
+  recurring: '定期记账',
+  transfer_between_accounts: '账户划转',
+}
+
 export interface TransactionRow extends Transaction {
   /** 软删除日期 YYYY-MM-DD，NULL = 未删除（schema v2 新增列） */
   deletedAt?: string | null
@@ -179,11 +189,39 @@ export class TransactionRepository {
     )
   }
 
+  /**
+   * 系统凭证守卫（审查 R3 的 F1，P0）。
+   *
+   * 期初建账 / 年末结账 / 折旧 / 摊销 / 定期记账 这些凭证是**成对生成**的：
+   * 用户在交易列表里删掉/改写其中一条腿，账本就永久借贷不平（旧 setup 实现实测差 5000），
+   * 而报表只是安静地显示"不平衡"，没有任何拦截。
+   *
+   * 这里按 `transactions.source` 拦截：`manual` 之外的来源一律不允许走"改/删"这条通用路径，
+   * 要撤销请走对应功能（期初只能重置；结账/折旧/摊销走各自页面）。
+   * 老库没有 `source` 列时（理论上不会，v4 迁移会补）按 `manual` 处理，避免误伤。
+   */
+  private async assertManualSource(id: number, action: string): Promise<void> {
+    let source: string | null = null
+    try {
+      const row = await this.db.queryOne<{ source: string | null }>(
+        'SELECT source FROM transactions WHERE id = ?', [id]
+      )
+      source = row?.source ?? null
+    } catch {
+      return // 未迁移的库 / 测试桩：放行（行为与 v4 之前一致）
+    }
+    if (!source || source === 'manual') return
+
+    const label = SYSTEM_SOURCE_LABELS[source] ?? '系统'
+    throw new Error(`${label}凭证不能直接${action}，请使用对应功能（期初建账 / 年末结账 / 折旧摊销页面）`)
+  }
+
   async update(id: number, tx: Partial<Transaction>): Promise<void> {
     const current = await this.findById(id)
     if (!current) throw new Error('交易不存在')
     if (current.isDeleted) throw new Error('已删除的交易无法修改')
     if (current.archived) throw new Error('已归档的交易无法修改')
+    await this.assertManualSource(id, '修改')
 
     const fields: string[] = []
     const params: any[] = []
@@ -212,6 +250,7 @@ export class TransactionRepository {
     if (!current) throw new Error('交易不存在')
     if (current.isDeleted) throw new Error('交易已被删除')
     if (current.archived) throw new Error('已归档的交易无法删除')
+    await this.assertManualSource(id, '删除')
     await this.db.execute(
       'UPDATE transactions SET is_deleted = 1, deleted_at = ? WHERE id = ?',
       [localDateStr(), id]
@@ -244,6 +283,7 @@ export class TransactionRepository {
     const current = await this.findById(id)
     if (!current) throw new Error('交易不存在')
     if (!current.isDeleted) throw new Error('活跃交易不能永久删除，请先软删除')
+    await this.assertManualSource(id, '永久删除')
 
     const assetAccountId = current.l3SubjectId ?? null
 
@@ -322,6 +362,59 @@ export class TransactionRepository {
       await this.permanentDelete(tx.id)
     }
     return expired.length
+  }
+
+  /**
+   * 全库借贷平衡检查（审查 R3 §4 的「主动提示」入口）。
+   *
+   * 现状：只有「设置 → 数据对账」页手动点一次才看得到借贷差；这里把检查抽成一个方法，
+   * 页面（首页横幅 / 报表页 / 对账页）可以直接调用它做主动提示。
+   * 返回 `balance = debit - credit`；`balanced` 是容差 0.01 的布尔值。
+   */
+  async getLedgerBalance(): Promise<{ debit: number; credit: number; balance: number; balanced: boolean }> {
+    const row = await this.db.queryOne<{ dr: number | null; cr: number | null }>(
+      `SELECT SUM(CASE WHEN direction = 'debit' THEN amount ELSE 0 END) AS dr,
+              SUM(CASE WHEN direction = 'credit' THEN amount ELSE 0 END) AS cr
+         FROM journal_entries`
+    )
+    const debit = Math.round((row?.dr ?? 0) * 100) / 100
+    const credit = Math.round((row?.cr ?? 0) * 100) / 100
+    const balance = Math.round((debit - credit) * 100) / 100
+    return { debit, credit, balance, balanced: Math.abs(balance) < 0.01 }
+  }
+
+  /**
+   * 找出**逐笔借贷不平**的凭证（账本不平的定位入口）。
+   * `getLedgerBalance()` 只给全库差额，用户仍然不知道是哪一张；这个能直接给出凭证 id。
+   */
+  async findUnbalanced(): Promise<Array<{
+    id: number; txDate: string; txType: string; note: string | null
+    source: string | null; debit: number; credit: number; diff: number
+  }>> {
+    const rows = await this.db.query<{
+      id: number; txDate: string; txType: string; note: string | null
+      source: string | null; dr: number | null; cr: number | null
+    }>(
+      `SELECT t.id AS id, t.tx_date AS txDate, t.tx_type AS txType, t.note AS note,
+              t.source AS source,
+              SUM(CASE WHEN je.direction = 'debit' THEN je.amount ELSE 0 END) AS dr,
+              SUM(CASE WHEN je.direction = 'credit' THEN je.amount ELSE 0 END) AS cr
+         FROM transactions t
+         JOIN journal_entries je ON je.transaction_id = t.id
+        WHERE t.is_deleted = 0
+        GROUP BY t.id
+       HAVING ABS(SUM(CASE WHEN je.direction = 'debit' THEN je.amount ELSE 0 END)
+                - SUM(CASE WHEN je.direction = 'credit' THEN je.amount ELSE 0 END)) >= 0.005`
+    )
+    return rows.map(r => {
+      const debit = Math.round((r.dr ?? 0) * 100) / 100
+      const credit = Math.round((r.cr ?? 0) * 100) / 100
+      return {
+        id: Number(r.id), txDate: String(r.txDate), txType: String(r.txType),
+        note: r.note ?? null, source: r.source ?? null,
+        debit, credit, diff: Math.round((debit - credit) * 100) / 100,
+      }
+    })
   }
 
   async recordEditHistory(transactionId: number, reason: string, changes: Record<string, {old: any, new: any}>): Promise<void> {

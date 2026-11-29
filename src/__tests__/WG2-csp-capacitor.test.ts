@@ -207,7 +207,8 @@ describe('任务 2：DDL 宽限窗在首屏完成后真的关掉了（主进程�
     expect(() => guard.check('DROP TABLE recurring_rules', [], 'execute')).toThrow(/DDL_LOCKED/)
     // 运行期该放行的照旧
     expect(() => guard.check('SELECT note FROM transactions', [], 'query')).not.toThrow()
-    expect(() => guard.check('INSERT INTO app_settings (key, value) VALUES (?, ?)', ['k', 'v'], 'insert')).not.toThrow()
+    // 键必须落在 app_settings 白名单里（R5 之后加了键白名单，这里用真实键）
+    expect(() => guard.check('INSERT INTO app_settings (key, value) VALUES (?, ?)', ['db_version', '3'], 'insert')).not.toThrow()
     expect(() => guard.check('PRAGMA table_info(investment_lots)', [], 'query')).not.toThrow()
   })
 
@@ -255,3 +256,4 @@ describe('任务 2：DDL 宽限窗在首屏完成后真的关掉了（主进程�
     ])
   })
 })
+

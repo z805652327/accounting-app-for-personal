@@ -136,33 +136,279 @@ export interface PinRecord {
   salt: string
 }
 
-/** sha256(salt + pin) */
-export function hashPin(pin: string, salt: string): string {
+// ---------------------------------------------------------------------------
+// KDF：PBKDF2-HMAC-SHA256（R5 加固）
+//
+// 为什么换：单轮 sha256(salt+pin) 的吞吐实测 40 万 hash/s，6 位纯数字的全键空间
+// 只有 1e6 → **2.5 秒穷举完**。拿到 app 数据文件（导出 JSON / 备份 / root 后的
+// 私有目录）的人等于没有应用锁。PBKDF2 把每次尝试的成本抬到 ~10^5 次迭代。
+//
+// 参数**存库**（`app_pin_kdf` = `pbkdf2-sha256:120000`）：
+//   · 将来提高轮数时，老用户的旧参数仍然能校验（按库里记的轮数算）；
+//   · 「有没有 `app_pin_kdf` 行」就是**新/旧格式的唯一判据**（见 readPinState）。
+// ---------------------------------------------------------------------------
+
+/** 当前默认 KDF 参数（新密码写入用这个） */
+export const PBKDF2_ITERATIONS = 120_000
+/** salt 字节数（hex 后 32 字符） */
+export const PBKDF2_SALT_BYTES = 16
+/** 派生密钥字节数（hex 后 64 字符，与旧格式长度一致，便于日志/断言复用） */
+export const PBKDF2_HASH_BYTES = 32
+/** KDF 参数存储键 */
+export const PIN_KDF_KEY = 'app_pin_kdf'
+/** 失败计数 / 退避截止时间存储键（JSON） */
+export const PIN_FAIL_KEY = 'app_pin_fail'
+
+export type PinKdf =
+  | { algorithm: 'pbkdf2-sha256'; iterations: number }
+  /** 降级/旧格式：单轮 sha256（仅当 crypto.subtle 不可用时显式记录，绝不静默） */
+  | { algorithm: 'sha256'; iterations: 1 }
+
+export const DEFAULT_PIN_KDF: PinKdf = { algorithm: 'pbkdf2-sha256', iterations: PBKDF2_ITERATIONS }
+export const LEGACY_SHA256_KDF: PinKdf = { algorithm: 'sha256', iterations: 1 }
+
+export function serializeKdf(kdf: PinKdf): string {
+  return `${kdf.algorithm}:${kdf.iterations}`
+}
+
+/**
+ * 解析库里的 KDF 参数。**返回 null = 没有这行（旧格式库）**。
+ * 行存在但内容坏了 → 也返回 null（按旧格式校验，宁可多算一次 sha256 也不能把用户锁在门外）。
+ */
+export function parseKdf(raw: string | null | undefined): PinKdf | null {
+  if (!raw) return null
+  const m = /^(pbkdf2-sha256|sha256):(\d{1,9})$/.exec(String(raw).trim())
+  if (!m) return null
+  const iterations = Number(m[2])
+  if (!Number.isFinite(iterations) || iterations <= 0) return null
+  if (m[1] === 'sha256') return LEGACY_SHA256_KDF
+  return { algorithm: 'pbkdf2-sha256', iterations }
+}
+
+function hexToBytes(hex: string): Uint8Array<ArrayBuffer> {
+  const clean = hex.length % 2 === 0 ? hex : '0' + hex
+  const out = new Uint8Array(clean.length / 2)
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(clean.substring(i * 2, i * 2 + 2), 16) || 0
+  return out
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  let out = ''
+  for (let i = 0; i < bytes.length; i++) out += bytes[i].toString(16).padStart(2, '0')
+  return out
+}
+
+function getSubtle(): SubtleCrypto | null {
+  const c = (globalThis as any).crypto
+  if (c && c.subtle && typeof c.subtle.deriveBits === 'function' && typeof c.subtle.importKey === 'function') {
+    return c.subtle as SubtleCrypto
+  }
+  return null
+}
+
+/** 当前宿主是否有 WebCrypto（Electron 渲染进程 / Android WebView 都有；某些测试环境没有） */
+export function hasSubtleCrypto(): boolean {
+  return getSubtle() !== null
+}
+
+/** 旧格式：单轮 sha256(salt + pin)，**只用于迁移期校验老哈希** */
+export function legacySha256Pin(pin: string, salt: string): string {
   return sha256Hex(`${salt}${pin}`)
 }
 
-/** 纯函数校验：给定 pin 与已存记录，判断是否一致 */
-export function verifyPin(pin: string, record: PinRecord | null | undefined): boolean {
-  if (!record || !record.hash || !record.salt) return false
-  const expected = record.hash.toLowerCase()
-  const actual = hashPin(pin, record.salt)
-  if (actual.length !== expected.length) return false
-  // 定长比较，避免早退
+async function derivePbkdf2(pin: string, salt: string, iterations: number): Promise<string> {
+  const subtle = getSubtle()
+  if (!subtle) throw new Error('crypto.subtle 不可用，无法计算 PBKDF2')
+  const key = await subtle.importKey(
+    'raw',
+    new TextEncoder().encode(pin),
+    { name: 'PBKDF2' },
+    false,
+    ['deriveBits'],
+  )
+  const bits = await subtle.deriveBits(
+    {
+      name: 'PBKDF2',
+      salt: hexToBytes(salt),
+      iterations: Math.max(1, Math.trunc(iterations)),
+      hash: 'SHA-256',
+    },
+    key,
+    PBKDF2_HASH_BYTES * 8,
+  )
+  return bytesToHex(new Uint8Array(bits))
+}
+
+/** 按给定 KDF 参数计算 PIN 哈希（迁移/测试都要能显式指定） */
+export async function hashPinWithKdf(pin: string, salt: string, kdf: PinKdf): Promise<string> {
+  if (kdf.algorithm === 'sha256') return legacySha256Pin(pin, salt)
+  return derivePbkdf2(pin, salt, kdf.iterations)
+}
+
+/**
+ * 当前默认 KDF：有 WebCrypto 就用 PBKDF2，没有则**显式**降级成 sha256 并警告
+ * （降级会被写进 `app_pin_kdf`，不是静默变弱）。
+ */
+export function selectKdf(): PinKdf {
+  if (hasSubtleCrypto()) return DEFAULT_PIN_KDF
+  if (typeof console !== 'undefined') {
+    console.warn('[FinBook] crypto.subtle 不可用：应用锁降级为单轮 SHA-256（已记录 app_pin_kdf=sha256:1）')
+  }
+  return LEGACY_SHA256_KDF
+}
+
+/** 默认参数（PBKDF2）计算 PIN 哈希 */
+export async function hashPin(
+  pin: string,
+  salt: string,
+  iterations: number = PBKDF2_ITERATIONS,
+): Promise<string> {
+  return derivePbkdf2(pin, salt, iterations)
+}
+
+/** 定长比较，避免早退泄露前缀信息 */
+function timingSafeEqualHex(a: string, b: string): boolean {
+  const x = a.toLowerCase()
+  const y = b.toLowerCase()
+  if (x.length !== y.length) return false
   let diff = 0
-  for (let i = 0; i < actual.length; i++) diff |= actual.charCodeAt(i) ^ expected.charCodeAt(i)
+  for (let i = 0; i < x.length; i++) diff |= x.charCodeAt(i) ^ y.charCodeAt(i)
   return diff === 0
+}
+
+/** 校验：给定 pin、已存记录与 KDF 参数 */
+export async function verifyPin(
+  pin: string,
+  record: PinRecord | null | undefined,
+  kdf: PinKdf = DEFAULT_PIN_KDF,
+): Promise<boolean> {
+  if (!record || !record.hash || !record.salt) return false
+  let actual: string
+  try {
+    actual = await hashPinWithKdf(pin, record.salt, kdf)
+  } catch {
+    // 拿不到 WebCrypto 却记着 pbkdf2 参数：判失败（fail-closed），不放行
+    return false
+  }
+  return timingSafeEqualHex(actual, record.hash)
+}
+
+// ---------------------------------------------------------------------------
+// 失败退避（必须持久化：否则攻击者重启一次就清零）
+// ---------------------------------------------------------------------------
+
+export interface BackoffStep {
+  /** 累计失败达到这个次数后开始退避 */
+  failures: number
+  /** 退避时长 */
+  delayMs: number
+}
+
+/**
+ * 退避阶梯（确定性、可测试）：
+ *   第 5 次失败 → 30 秒；第 8 次 → 5 分钟；第 10 次起 → 1 小时（封顶）。
+ * 6 位 PIN 空间 1e6，若每次尝试要等 1 小时，在线穷举不可行。
+ */
+export const PIN_BACKOFF_STEPS: readonly BackoffStep[] = [
+  { failures: 5, delayMs: 30_000 },
+  { failures: 8, delayMs: 5 * 60_000 },
+  { failures: 10, delayMs: 60 * 60_000 },
+]
+
+/** 当前累计失败次数对应的退避时长（0 = 不退避） */
+export function backoffDelayFor(failures: number): number {
+  let delay = 0
+  for (const step of PIN_BACKOFF_STEPS) {
+    if (failures >= step.failures) delay = step.delayMs
+  }
+  return delay
+}
+
+export interface PinFailState {
+  /** 连续失败次数（校验成功后清零） */
+  count: number
+  /** 退避截止时间（epoch ms；0 = 未退避） */
+  lockedUntil: number
+}
+
+const EMPTY_FAIL_STATE: PinFailState = { count: 0, lockedUntil: 0 }
+
+/** 读取持久化的失败/退避状态。坏数据 → 当作空（不能因为一行 JSON 坏了就让人永远进不去） */
+export async function readPinFailState(db: IDatabase): Promise<PinFailState> {
+  try {
+    const row = await db.queryOne<{ value: string }>(
+      'SELECT value FROM app_settings WHERE key = ?',
+      [PIN_FAIL_KEY],
+    )
+    if (!row?.value) return { ...EMPTY_FAIL_STATE }
+    const parsed = JSON.parse(row.value) as Partial<PinFailState>
+    const count = Number(parsed?.count)
+    const lockedUntil = Number(parsed?.lockedUntil)
+    return {
+      count: Number.isFinite(count) && count > 0 ? Math.trunc(count) : 0,
+      lockedUntil: Number.isFinite(lockedUntil) && lockedUntil > 0 ? Math.trunc(lockedUntil) : 0,
+    }
+  } catch {
+    return { ...EMPTY_FAIL_STATE }
+  }
+}
+
+async function writePinFailState(db: IDatabase, state: PinFailState): Promise<void> {
+  await db.execute(
+    'INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)',
+    [PIN_FAIL_KEY, JSON.stringify(state)],
+  )
+}
+
+/** 记一次失败：累计 +1，按阶梯算退避截止时间并落盘 */
+export async function recordPinFailure(
+  db: IDatabase,
+  previous: PinFailState,
+  now: number = Date.now(),
+): Promise<PinFailState> {
+  const count = (previous?.count ?? 0) + 1
+  const delay = backoffDelayFor(count)
+  const next: PinFailState = { count, lockedUntil: delay > 0 ? now + delay : 0 }
+  await writePinFailState(db, next)
+  return next
+}
+
+/** 校验成功 / 重设 PIN / 关闭应用锁时清零 */
+export async function clearPinFailures(db: IDatabase): Promise<void> {
+  await db.execute('DELETE FROM app_settings WHERE key = ?', [PIN_FAIL_KEY])
+}
+
+/** 退避剩余时间的人类可读文案（PinDialog 用） */
+export function formatRetryAfter(ms: number): string {
+  const sec = Math.max(0, Math.ceil(ms / 1000))
+  if (sec <= 0) return '0 秒'
+  if (sec < 60) return `${sec} 秒`
+  const min = Math.floor(sec / 60)
+  const rest = sec % 60
+  if (min < 60) return rest > 0 ? `${min} 分 ${rest} 秒` : `${min} 分钟`
+  const hour = Math.floor(min / 60)
+  const restMin = min % 60
+  return restMin > 0 ? `${hour} 小时 ${restMin} 分` : `${hour} 小时`
 }
 
 export type PinState =
   | { enabled: false }
-  | { enabled: true; legacy: false; record: PinRecord; corrupted?: boolean }
+  | { enabled: true; legacy: false; record: PinRecord; kdf: PinKdf; corrupted?: boolean }
   | { enabled: true; legacy: true; plain: string }
 
-/** 读取当前 PIN 状态（优先哈希，回落旧的明文 app_pin） */
+/**
+ * 读取当前 PIN 状态。
+ *
+ * 格式判据（明确、可迁移）：
+ *   · 有明文 `app_pin` 行 → 最老的格式（legacy: true），校验通过后升级；
+ *   · 有 `app_pin_hash` + `app_pin_salt` + **`app_pin_kdf` 行** → 新格式（按库里记的参数校验）；
+ *   · 有 hash/salt 但**没有 kdf 行** → 旧的单轮 SHA-256（迁移期），校验通过后重写为新 KDF；
+ *   · 只有 hash 或只有 salt → corrupted（fail-closed，任何输入都不放行）。
+ */
 export async function readPinState(db: IDatabase): Promise<PinState> {
   const rows = await db.query<{ key: string; value: string }>(
-    'SELECT key, value FROM app_settings WHERE key IN (?, ?, ?)',
-    [PIN_HASH_KEY, PIN_SALT_KEY, LEGACY_PIN_KEY],
+    'SELECT key, value FROM app_settings WHERE key IN (?, ?, ?, ?)',
+    [PIN_HASH_KEY, PIN_SALT_KEY, LEGACY_PIN_KEY, PIN_KDF_KEY],
   )
   const map = new Map<string, string>()
   for (const r of rows) map.set(r.key, r.value)
@@ -176,7 +422,11 @@ export async function readPinState(db: IDatabase): Promise<PinState> {
 
   const hash = map.get(PIN_HASH_KEY)
   const salt = map.get(PIN_SALT_KEY)
-  if (hash && salt) return { enabled: true, legacy: false, record: { hash, salt } }
+  if (hash && salt) {
+    // 有 kdf 行 = 新格式；没有 = 旧的裸 SHA-256（parseKdf 返回 null）
+    const kdf = parseKdf(map.get(PIN_KDF_KEY)) ?? LEGACY_SHA256_KDF
+    return { enabled: true, legacy: false, kdf, record: { hash, salt } }
+  }
 
   // 审查 E 的 P1：这里原来直接返回 enabled:false —— 于是删掉 salt（或 hash）一行就能
   // 让应用锁凭空消失、直接进账本（fail-open）。现在改成 fail-closed：
@@ -184,6 +434,7 @@ export async function readPinState(db: IDatabase): Promise<PinState> {
   if (hash || salt) {
     return {
       enabled: true, legacy: false, corrupted: true,
+      kdf: parseKdf(map.get(PIN_KDF_KEY)) ?? LEGACY_SHA256_KDF,
       record: { hash: hash ?? '', salt: salt ?? '' },
     }
   }
@@ -195,10 +446,15 @@ export async function isPinEnabled(db: IDatabase): Promise<boolean> {
   return (await readPinState(db)).enabled
 }
 
-/** 写入加盐哈希，并删掉旧的明文行 */
-export async function setPin(db: IDatabase, pin: string): Promise<PinRecord> {
-  const salt = randomSalt()
-  const record = { hash: hashPin(pin, salt), salt }
+/**
+ * 写入新 PIN：加盐 PBKDF2 哈希 + **KDF 参数**，并删掉旧的明文行、清零失败计数。
+ * 返回值带上实际用到的 kdf，方便调用方/测试断言。
+ */
+export async function setPin(db: IDatabase, pin: string): Promise<PinRecord & { kdf: PinKdf }> {
+  const salt = randomSalt(PBKDF2_SALT_BYTES)
+  const kdf = selectKdf()
+  const hash = await hashPinWithKdf(pin, salt, kdf)
+  const record = { hash, salt, kdf }
   await db.execute(
     "INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)",
     [PIN_HASH_KEY, record.hash],
@@ -207,7 +463,13 @@ export async function setPin(db: IDatabase, pin: string): Promise<PinRecord> {
     "INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)",
     [PIN_SALT_KEY, record.salt],
   )
+  // 参数落库：将来提高轮数时，老用户的旧参数仍能按库里的值校验
+  await db.execute(
+    "INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)",
+    [PIN_KDF_KEY, serializeKdf(kdf)],
+  )
   await db.execute('DELETE FROM app_settings WHERE key = ?', [LEGACY_PIN_KEY])
+  await clearPinFailures(db)
   return record
 }
 
@@ -224,23 +486,125 @@ export async function clearPin(db: IDatabase): Promise<void> {
   await db.execute('DELETE FROM app_settings WHERE key IN (?, ?, ?)', [
     PIN_HASH_KEY, PIN_SALT_KEY, LEGACY_PIN_KEY,
   ])
+  // KDF 参数与失败计数一并清掉：关掉应用锁后不该残留退避状态
+  await db.execute('DELETE FROM app_settings WHERE key IN (?, ?)', [PIN_KDF_KEY, PIN_FAIL_KEY])
+}
+
+export type PinVerifyReason = 'ok' | 'no-pin' | 'wrong-pin' | 'locked-out'
+
+export interface PinVerifyResult {
+  ok: boolean
+  reason: PinVerifyReason
+  /** 连续失败次数（成功后为 0） */
+  failures: number
+  /** 还需要等多久才能再试（0 = 可以试） */
+  retryAfterMs: number
+  /** 本次校验是否顺便把旧格式升级成了新 KDF */
+  migrated: boolean
+}
+
+/**
+ * 带**退避与迁移**的完整校验（所有调用方都应走这里：PinDialog、导出前验证）。
+ *
+ * 顺序很重要：
+ *   1. 先看退避：退避期内**即使密码正确也不放行**（否则退避形同虚设）；
+ *   2. 再校验：旧格式（明文/裸 SHA-256）通过后立即用新 KDF 重写；
+ *   3. 失败时持久化计数并算下一次退避。
+ *
+ * 未设置 PIN → `ok: true`（等同于"锁是关着的"）。
+ */
+export async function verifyPinFromDbDetailed(
+  db: IDatabase,
+  input: string,
+  now: number = Date.now(),
+): Promise<PinVerifyResult> {
+  const state = await readPinState(db)
+  if (!state.enabled) {
+    return { ok: true, reason: 'no-pin', failures: 0, retryAfterMs: 0, migrated: false }
+  }
+
+  const failState = await readPinFailState(db)
+  const retryAfterMs = Math.max(0, (failState.lockedUntil || 0) - now)
+  if (retryAfterMs > 0) {
+    return { ok: false, reason: 'locked-out', failures: failState.count, retryAfterMs, migrated: false }
+  }
+
+  let ok = false
+  if (state.legacy) {
+    ok = input === state.plain
+  } else if (state.corrupted) {
+    // 记录残缺：任何输入都不放行（fail-closed），也不做"升级"
+    ok = false
+  } else {
+    ok = await verifyPin(input, state.record, state.kdf)
+  }
+
+  if (!ok) {
+    const next = await recordPinFailure(db, failState, now)
+    return {
+      ok: false,
+      reason: 'wrong-pin',
+      failures: next.count,
+      retryAfterMs: Math.max(0, (next.lockedUntil || 0) - now),
+      migrated: false,
+    }
+  }
+
+  // ---- 成功 ----
+  await clearPinFailures(db)
+  let migrated = false
+  if (state.legacy) {
+    // 明文 → 新 KDF
+    migrated = await tryMigratePin(db, input)
+  } else if (!state.corrupted && state.kdf.algorithm !== 'pbkdf2-sha256') {
+    // 旧的裸 SHA-256（没有 app_pin_kdf 行）→ 新 KDF
+    migrated = await tryMigratePin(db, input)
+  }
+  return { ok: true, reason: 'ok', failures: 0, retryAfterMs: 0, migrated }
+}
+
+/**
+ * 升级 PIN 哈希格式。
+ *
+ * **锁态下这一步必须能被跳过**：Electron 主进程守卫在锁定期间禁止写
+ * `app_pin_hash/salt/kdf`，而校验 PIN 恰好发生在锁定期间 —— 如果这里直接 await
+ * `setPin()`，写会被 `LOCKED_WRITE` 打回，连正确密码也解不开锁（升级后用户被
+ * 永久锁在门外，桌面端实测踩到）。所以失败时把明文暂存下来，由 `App.vue` 在
+ * **解锁成功之后**调 `flushPendingPinMigration()` 完成升级。
+ */
+let pendingKdfMigration: string | null = null
+
+async function tryMigratePin(db: IDatabase, pin: string): Promise<boolean> {
+  try {
+    await setPin(db, pin)
+    pendingKdfMigration = null
+    return true
+  } catch {
+    pendingKdfMigration = pin
+    return false
+  }
+}
+
+/** 解锁成功后补做被推迟的 PIN 哈希升级；返回是否真的升级了 */
+export async function flushPendingPinMigration(db: IDatabase): Promise<boolean> {
+  const pin = pendingKdfMigration
+  if (!pin) return false
+  pendingKdfMigration = null
+  try {
+    await setPin(db, pin)
+    return true
+  } catch {
+    pendingKdfMigration = pin
+    return false
+  }
 }
 
 /**
  * 校验用户输入。未设置 PIN 时视为通过。
- * 读到旧明文行 → 校验通过后自动升级为哈希（迁移路径）。
+ * 旧格式（明文 / 裸 SHA-256）校验通过后自动升级为 PBKDF2（迁移路径）。
  */
 export async function verifyPinFromDb(db: IDatabase, input: string): Promise<boolean> {
-  const state = await readPinState(db)
-  if (!state.enabled) return true
-  if (state.legacy) {
-    const ok = input === state.plain
-    if (ok) await upgradeLegacyPin(db, input)
-    return ok
-  }
-  // 记录残缺（只有 hash 或只有 salt）：fail-closed，任何输入都不放行
-  if (state.corrupted) return false
-  return verifyPin(input, state.record)
+  return (await verifyPinFromDbDetailed(db, input)).ok
 }
 
 /** 忘记密码的逃生口文案（PinDialog 使用） */
@@ -256,7 +620,12 @@ export const FORGOT_PIN_HELP =
 export interface PinGateState {
   visible: boolean
   error: string
+  /** 已累计的失败次数（仅用于文案；真实来源是库里的 app_pin_fail） */
   attempts: number
+  /** 连续失败次数（持久化值的镜像） */
+  failures: number
+  /** 退避截止时间（epoch ms；0 = 未退避）。PinDialog 用它显示倒计时并禁用输入 */
+  lockedUntil: number
   busy: boolean
   resolve: ((unlocked: boolean) => void) | null
 }
@@ -265,6 +634,8 @@ export const pinGate = reactive<PinGateState>({
   visible: false,
   error: '',
   attempts: 0,
+  failures: 0,
+  lockedUntil: 0,
   busy: false,
   resolve: null,
 })
@@ -284,30 +655,69 @@ export function requestPinUnlock(): Promise<boolean> {
     pinGate.error = ''
     pinGate.attempts = 0
     pinGate.busy = false
+    // 注意：lockedUntil / failures 不重置 —— 它们来自持久化状态，
+    // 重新打开输入框时应当仍然显示剩余等待时间。
     pinGate.resolve = resolve
     pinGate.visible = true
   })
 }
 
 /**
+ * 打开输入框时把**持久化**的退避状态灌进 gate：
+ * 这样"输错 5 次 → 杀进程 → 重开 App"也能立刻显示倒计时，而不是看起来可以随便试。
+ */
+export async function hydratePinGateLockout(db: IDatabase, now: number = Date.now()): Promise<void> {
+  try {
+    const state = await readPinFailState(db)
+    pinGate.failures = state.count
+    const remaining = Math.max(0, (state.lockedUntil || 0) - now)
+    pinGate.lockedUntil = remaining > 0 ? state.lockedUntil : 0
+    if (remaining > 0) {
+      pinGate.error = `尝试次数过多，请 ${formatRetryAfter(remaining)} 后重试`
+    }
+  } catch {
+    /* 读不到失败状态就当作没锁（真正的校验仍会再读一次，不会因此放行） */
+  }
+}
+
+/**
  * PinDialog 提交一次输入。返回是否通过；通过则会 settle 闸门 promise。
  * db 由调用方注入（App/PinDialog 传 getDatabase()，测试传内存库）。
+ *
+ * 退避语义：进入退避后**即使输入正确也返回 false**（校验顺序见 verifyPinFromDbDetailed）。
  */
-export async function submitPinAttempt(db: IDatabase, input: string): Promise<boolean> {
+export async function submitPinAttempt(
+  db: IDatabase,
+  input: string,
+  now: number = Date.now(),
+): Promise<boolean> {
   pinGate.busy = true
   try {
-    const ok = await verifyPinFromDb(db, input)
-    if (ok) {
+    const res = await verifyPinFromDbDetailed(db, input, now)
+    pinGate.failures = res.failures
+
+    if (res.ok) {
       pinGate.error = ''
+      pinGate.attempts = 0
+      pinGate.lockedUntil = 0
       pinGate.visible = false
       settleGate(true)
+      return true
+    }
+
+    pinGate.attempts = res.failures
+    if (res.retryAfterMs > 0) {
+      pinGate.lockedUntil = now + res.retryAfterMs
+      pinGate.error = res.reason === 'locked-out'
+        ? `尝试次数过多，请 ${formatRetryAfter(res.retryAfterMs)} 后重试`
+        : `密码错误 ${res.failures} 次，请 ${formatRetryAfter(res.retryAfterMs)} 后重试`
     } else {
-      pinGate.attempts += 1
-      pinGate.error = pinGate.attempts > 1
-        ? `密码错误（已错 ${pinGate.attempts} 次），请重试`
+      pinGate.lockedUntil = 0
+      pinGate.error = res.failures > 1
+        ? `密码错误（已错 ${res.failures} 次），请重试`
         : '密码错误，请重试'
     }
-    return ok
+    return false
   } finally {
     pinGate.busy = false
   }
@@ -319,11 +729,13 @@ export function cancelPinUnlock(): void {
   settleGate(false)
 }
 
-/** 测试 / 重新登录时清理闸门状态 */
+/** 测试 / 重新登录时清理闸门状态（同时清掉内存里的退避镜像，不动库里的持久化状态） */
 export function resetPinGate(): void {
   pinGate.visible = false
   pinGate.error = ''
   pinGate.attempts = 0
+  pinGate.failures = 0
+  pinGate.lockedUntil = 0
   pinGate.busy = false
   pinGate.resolve = null
 }

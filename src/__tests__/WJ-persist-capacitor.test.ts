@@ -171,6 +171,9 @@ describe('WJ-PERSIST-2 Capacitor 落盘合批（250ms 时间窗）', () => {
     expect(stored()).toBe(baseline)
 
     await vi.advanceTimersByTimeAsync(250)
+    // 让计时器触发的那次落盘跑完：等串行链本身（比固定次数的 macrotask 轮询稳定，
+    // 并行跑全量时不会因为 import/IO 慢一拍而误判）
+    await ((instance as any).flushChain as Promise<void>)
     await drain()
 
     expect(h.fileWrites.count).toBe(1)

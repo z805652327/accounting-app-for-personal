@@ -1,12 +1,18 @@
 import type { IDatabase } from '@/database'
 import initSqlJs from 'sql.js'
-import { encodeSnapshot, decodeSnapshot, locateWasm } from './sqlite-h5'
+import {
+  decodeSnapshotMeta,
+  encodeSnapshotMeta,
+  locateWasm,
+  type DecodedSnapshot,
+} from './sqlite-h5'
 import { camelKeys } from './sqlite-app'
 
 type SqlJsDatabase = any
 
 const DB_FILENAME = 'accounting.db'
 const LEGACY_STORAGE_KEY = 'accounting_db_capacitor'
+const WRITER = 'capacitor'
 
 /**
  * 合批窗口（ms）。与 h5 端同一个口径（REVIEW-D §P0）：窗口内多次写只落盘一次，
@@ -16,6 +22,9 @@ const LEGACY_STORAGE_KEY = 'accounting_db_capacitor'
  * 卸载/切后台走同步 `flushSync()`（只写 localStorage，不会被打断）。
  */
 const SAVE_WINDOW_MS = 250
+/** 连续「两份副本都写失败」的次数达到这个值 → 只读降级（R2 P1） */
+const MAX_FAILED_FLUSHES = 2
+const READONLY_RETRY_MS = 5000
 
 async function getFilesystem(): Promise<any> {
   try {
@@ -39,55 +48,89 @@ export class CapacitorDatabase implements IDatabase {
   private txDepth = 0
   private lastSaveFailed = false
   private lastPersistAt = 0
+  /** 单调递增的快照序号（信封持久化；双副本比较靠它） */
+  private seq = 0
+  /** 连续「文件与 localStorage 都写失败」的次数 —— 达到 2 次进入只读降级 */
+  private failedFlushes = 0
+  private retryTimer: ReturnType<typeof setTimeout> | null = null
 
+  /**
+   * 启动时读**两份副本**（文件 + localStorage 备份），按信封 `seq` 取最大
+   * （seq 相同再比 savedAt，仍相同优先文件）。解析失败的那份降级为"不可用"
+   * 而不是"空库"；两份都不可用才抛错。
+   *
+   * 旧实现只认文件：磁盘满导致文件写失败后，localStorage 里其实有更新的快照，
+   * 重启却回退到旧文件（R2 审查实测 `新3` 丢失）；`flushSync()` 写的应急备份
+   * 同样永远赢不了文件。
+   */
   async init(): Promise<void> {
     const SQL = await this.getSqlJs()
-    let saved: Uint8Array | null = null
 
+    // ---- 副本 1：文件 ----
     const fs = await getFilesystem()
+    let fileRaw: string | null = null
+    let fileReadError: unknown = null
     if (fs) {
-      let raw: string | null = null
       try {
         const result = await fs.Filesystem.readFile({
           path: DB_FILENAME,
           directory: fs.Directory.Data,
           encoding: fs.Encoding.UTF8,
         })
-        raw = typeof result.data === 'string'
+        const text = typeof result.data === 'string'
           ? result.data
           : await (result.data as Blob).text()
-      } catch {
-        // 只有"文件不存在"可以走空库；这里无法区分权限错误，所以当作首次启动，
-        // 但下面若发现 localStorage 里有可用的旧快照会优先用它。
-        raw = null
-      }
-      if (raw) {
-        // 解析失败必须抛错：静默当空库会在下一次 flush 时覆盖掉那份可能还能抢救的文件。
-        // h5 端对同一场景也是刻意抛错的，两端策略保持一致。
-        try {
-          saved = decodeSnapshot(raw)
-        } catch (e) {
-          throw new Error(
-            `账本文件已损坏，已停止启动以免覆盖原数据（${DB_FILENAME}）：${(e as Error).message}`
-          )
-        }
+        fileRaw = text && text.length > 0 ? text : null   // 空文件 = 没有内容，视为无副本
+      } catch (e) {
+        // 文件不存在 / 权限错误都进这里：这一份记成"不可用"，但不是"空库"
+        fileReadError = e
+        fileRaw = null
       }
     }
 
-    if (!saved) {
-      const backup = localStorage.getItem(LEGACY_STORAGE_KEY)
-      if (backup) {
-        try {
-          saved = decodeSnapshot(backup)
-        } catch (e) {
-          throw new Error(
-            `本地账本备份已损坏，已停止启动以免覆盖原数据：${(e as Error).message}`
-          )
-        }
+    // ---- 副本 2：localStorage 备份 ----
+    let backupRaw: string | null = null
+    try {
+      backupRaw = localStorage.getItem(LEGACY_STORAGE_KEY)
+    } catch {
+      backupRaw = null
+    }
+
+    const candidates: { label: string; raw: string }[] = []
+    if (fileRaw) candidates.push({ label: `${DB_FILENAME}（文件）`, raw: fileRaw })
+    if (backupRaw) candidates.push({ label: 'localStorage 备份', raw: backupRaw })
+
+    const usable: (DecodedSnapshot & { label: string })[] = []
+    const broken: string[] = []
+    for (const c of candidates) {
+      try {
+        usable.push({ label: c.label, ...decodeSnapshotMeta(c.raw) })
+      } catch (e) {
+        broken.push(`${c.label}: ${(e as Error).message}`)
       }
     }
 
-    this.db = saved ? new SQL.Database(saved) : new SQL.Database()
+    if (candidates.length > 0 && usable.length === 0) {
+      throw new Error(
+        `账本已损坏，已停止启动以免覆盖原数据（${broken.join('；')}）`
+      )
+    }
+
+    usable.sort((a, b) => (b.seq - a.seq) || (b.savedAt - a.savedAt) ||
+      (a.label === `${DB_FILENAME}（文件）` ? -1 : 1))
+
+    const chosen = usable[0]
+    if (chosen) {
+      this.seq = chosen.seq
+      if (broken.length > 0) {
+        console.warn(`[FinBook] 有一份账本副本不可用，已改用较新的合法副本：${broken.join('；')}`)
+      }
+      if (fileReadError && chosen.label !== `${DB_FILENAME}（文件）`) {
+        console.warn('[FinBook] 账本文件不可读，已改用 localStorage 备份：', fileReadError)
+      }
+    }
+
+    this.db = chosen ? new SQL.Database(chosen.bytes) : new SQL.Database()
     this.applyPragmas()
 
     // 三条卸载/切后台路径：合批窗口内切走不能丢数据（同步、只写 localStorage）
@@ -122,6 +165,16 @@ export class CapacitorDatabase implements IDatabase {
   /** 上一次落盘是否失败 —— 供 UI 提示 */
   get saveFailed(): boolean {
     return this.lastSaveFailed
+  }
+
+  /** 只读降级：两份副本连续都写不进去时置位（读仍可用） */
+  get readOnly(): boolean {
+    return this.failedFlushes >= MAX_FAILED_FLUSHES
+  }
+
+  /** 当前快照序号（诊断用） */
+  get snapshotSeq(): number {
+    return this.seq
   }
 
   /** 事务是否进行中 —— 与 h5 / app / electron 四端同名，供上层判断能否安全 export */
@@ -191,33 +244,47 @@ export class CapacitorDatabase implements IDatabase {
     try {
       const data = this.db.export()
       this.applyPragmas()
-      localStorage.setItem(LEGACY_STORAGE_KEY, encodeSnapshot(data))
+      const nextSeq = this.seq + 1
+      localStorage.setItem(LEGACY_STORAGE_KEY, encodeSnapshotMeta(data, {
+        seq: nextSeq, savedAt: Date.now(), writer: WRITER,
+      }))
+      // 序号必须跟着推进：否则下一次异步落盘会写出更小的 seq，双副本比较会倒挂
+      this.seq = nextSeq
       this.lastSaveFailed = false
+      this.failedFlushes = 0
     } catch (e) {
       this.lastSaveFailed = true
+      this.failedFlushes++
+      if (this.readOnly) this.scheduleReadOnlyRetry()
       console.error('[FinBook] 应急保存失败：', e)
     }
   }
 
-  /** 异步落盘：先写文件（主副本），再写 localStorage（备副本） */
+  /** 异步落盘：先写文件（主副本），再写 localStorage（备副本），两份都带同一个 seq */
   private async flush(): Promise<void> {
     if (!this.db || this.flushing) return
-    if (this.txDepth > 0) return // 事务中途 export 会静默摧毁事务
+    if (this.txDepth > 0) return // 事务中途 export 会静默摧毁 transaction
     this.flushing = true
     try {
       const data = this.db.export()
       this.applyPragmas()
 
+      const nextSeq = this.seq + 1
+      const savedAt = Date.now()
+      const payload = encodeSnapshotMeta(data, { seq: nextSeq, savedAt, writer: WRITER })
+
+      let durable = 0      // 本轮真正写成功的副本数（0 = 没有任何持久化）
       const fs = await getFilesystem()
       if (fs) {
         try {
           await fs.Filesystem.writeFile({
             path: DB_FILENAME,
-            data: encodeSnapshot(data),
+            data: payload,
             directory: fs.Directory.Data,
             encoding: fs.Encoding.UTF8,
           })
           this.lastSaveFailed = false
+          durable++
         } catch (e) {
           this.lastSaveFailed = true
           console.error('[FinBook] 文件落盘失败：', e)
@@ -225,11 +292,20 @@ export class CapacitorDatabase implements IDatabase {
       }
 
       try {
-        localStorage.setItem(LEGACY_STORAGE_KEY, encodeSnapshot(data))
+        localStorage.setItem(LEGACY_STORAGE_KEY, payload)
+        durable++
       } catch (e) {
         // 配额溢出：文件副本已成功时不算致命，但要记录下来
         if (!fs) this.lastSaveFailed = true
         console.error('[FinBook] localStorage 备份失败：', e)
+      }
+
+      if (durable > 0) {
+        this.seq = nextSeq
+        this.failedFlushes = 0
+      } else {
+        this.failedFlushes++
+        if (this.readOnly) this.scheduleReadOnlyRetry()
       }
 
       this.lastPersistAt = Date.now()
@@ -241,7 +317,30 @@ export class CapacitorDatabase implements IDatabase {
     }
   }
 
+  /** 只读降级（R2 P1）：两份副本连续都写不进去 → 拒绝写操作，别再说"已保存" */
+  private assertWritable(): void {
+    if (!this.readOnly) return
+    const err: Error & { code?: string } = new Error(
+      '本地存储写入失败，已进入只读模式：请导出备份并清理存储空间（腾出空间后会自动恢复）'
+    )
+    err.code = 'ELEDGERREADONLY'
+    throw err
+  }
+
+  private scheduleReadOnlyRetry(): void {
+    if (this.retryTimer !== null) return
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null
+      if (!this.readOnly) return
+      void this.enqueueFlush()
+      if (this.readOnly) this.scheduleReadOnlyRetry()
+    }, READONLY_RETRY_MS)
+    const timer = this.retryTimer as unknown as { unref?: () => void }
+    if (timer && typeof timer.unref === 'function') timer.unref()
+  }
+
   async execute(sql: string, params?: any[]): Promise<void> {
+    this.assertWritable()
     this.db!.run(sql, params)
     this.scheduleSave()
   }
@@ -273,12 +372,14 @@ export class CapacitorDatabase implements IDatabase {
   }
 
   async insert(sql: string, params?: any[]): Promise<number> {
+    this.assertWritable()
     this.db!.run(sql, params)
     this.scheduleSave()
     return (this.db!.exec("SELECT last_insert_rowid() as id")[0]?.values[0]?.[0] as number) ?? 0
   }
 
   async transaction<T>(fn: () => Promise<T>): Promise<T> {
+    this.assertWritable()
     this.db!.run('BEGIN')
     this.txDepth++
     try {
@@ -298,3 +399,4 @@ export class CapacitorDatabase implements IDatabase {
     }
   }
 }
+

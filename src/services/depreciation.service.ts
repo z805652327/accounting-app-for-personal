@@ -403,7 +403,16 @@ export class DepreciationService {
   /**
    * 唯一的期次金额算法（`update()` / `generatePendingItems()` / `nextPeriodAmount()` 共用）。
    *
-   * 每期：理论月额（末期倒挤余数）→ 夹「剩余可折旧额」上界；预算耗尽即停止。
+   * 每期金额 = min(理论月额, 剩余可折旧额)；**最后一期直接用「剩余可折旧额」一次提完**。
+   *
+   * 为什么末期必须用 budget 而不是 `total − monthly × (months−1)`（审查 R3 的 F2）：
+   * 后者假设前 months−1 期都按**当前**月额提过；一旦改过期数/残值，前面已提的是旧月额，
+   * 末期金额补不上差额，而循环到第 months 期就结束 → 剩余可折旧额永久挂在账上
+   * （实测 6000/12 期提 3 期后改 6 期：只提到 4500，差 1500，且从此不再生成期次）。
+   *
+   * 收尾补提：若期次已经用尽（例如把 12 期改成 6 期、而前 8 期都提过了）但预算仍有余额，
+   * 在最后一期补一张「一次提完剩余」的期次，保证任何参数变更路径都收敛到 `原值 − 残值`。
+   * 仍受「不产生未来日期」约束（dueDate > today 时留给下一次生成）。
    */
   private async buildSchedule(
     cfg: DepreciationConfig,
@@ -433,15 +442,26 @@ export class DepreciationService {
       if (!opts.ignoreDueDate && dueDate > today) break  // P2-1: 不产生未来日期
       if (handled.has(period)) continue
 
-      const theoretical = period >= months
-        ? round2(total - monthly * (months - 1))         // 末期倒挤余数
-        : monthly
-      const amount = round2(Math.min(theoretical, budget))  // 先夹上界，再收口
+      // 最后一期用「剩余可折旧额」倒挤：
+      //   - 除不尽时把余数收进来（333.33×2 + 333.34）；
+      //   - 改过期数/残值、前面各期按旧月额提过时，这一期会把欠口一次补齐（F2 的修复点）。
+      const isLast = period >= months
+      const amount = round2(Math.min(isLast ? budget : monthly, budget))
       if (amount <= 0) break
 
       out.push({ period, dueDate, amount })
       budget = round2(budget - amount)
     }
+
+    // 收尾补提：期次已经全部提过（例如绕过 update() 把期数改小）但预算仍有余额 →
+    // 在最后一期位置补一次「一次提完剩余」。仍受"不产生未来日期"约束。
+    if (out.length === 0 && budget > 0.005) {
+      const dueDate = addMonths(start, months)
+      if (opts.ignoreDueDate || dueDate <= today) {
+        out.push({ period: months, dueDate, amount: budget })
+      }
+    }
+
     return out
   }
 

@@ -9,21 +9,41 @@ on:
 permissions:
   contents: write
 
+# P2（R1-B/R1-N4）：同一 ref 只保留最新一次构建，避免并发 push 抢同一个 artifact 名。
+concurrency:
+  group: apk-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Read version
+      - name: 'Read version (B2: 单调 versionCode)'
         id: ver
         run: |
-          VERSION=$(node -p "JSON.parse(require('fs').readFileSync('package.json','utf8')).version")
-          CODE=$(node -p "parseInt(JSON.parse(require('fs').readFileSync('package.json','utf8')).version.split('.').join('').padEnd(3,'0').slice(0,6))")
+          set -euo pipefail
+          VERSION=$(node -p "require('./package.json').version")
+          # B2：versionCode = major*10000 + minor*100 + patch（1.1.0 → 10100、2.0.0 → 20000）
+          # 旧实现把三段拼成数字（1.10.0 → 1100、2.0.0 → 200），跨段位会倒退 → 降级安装。
+          CODE=$(node build/version.cjs code "$VERSION")
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "code=$CODE" >> "$GITHUB_OUTPUT"
-          echo "Resolved version: $VERSION (code $CODE)"
+          echo "Resolved version: $VERSION (versionCode $CODE)"
+
+      - name: Verify tag == package.json version (B4)
+        # B4：tag 与 package.json 不一致时，Release 资产名 FinBook-<version>.apk 与 tag 对不上，
+        # releases/latest/download 直链会 404。这里在构建前就拦掉。
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" != refs/tags/v* ]]; then
+            echo "非 tag 构建（$GITHUB_REF），跳过 tag↔version 校验"
+            exit 0
+          fi
+          node build/version.cjs check-tag "$GITHUB_REF_NAME" "${{ steps.ver.outputs.version }}"
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -38,6 +58,33 @@ jobs:
         # 14.6k 行 TS 此前从未类型检查过。2026-11-28 复测 `tsc --noEmit` 已 0 error，
         # 所以从"只加脚本"升级为门禁；如果它因他人并行改动而红，删掉本步骤即可回退。
         run: npm run typecheck
+
+      - name: 'Test gate (B3: 全量测试，失败即阻断)'
+        timeout-minutes: 15
+        env:
+          # 测试里有用例按"今天"算期次（月末当天会多一期）；固定时区避免 UTC 跨零点抖动。
+          TZ: Asia/Shanghai
+        run: |
+          set -euo pipefail
+          npm test 2>&1 | tee vitest.log
+          SKIPPED=$(node -e "
+            const fs = require('fs')
+            const text = fs.readFileSync('vitest.log', 'utf8')
+            const lines = [...text.matchAll(/^\s*Tests\s+(.*)/gm)]
+            if (!lines.length) { console.log('NA'); process.exit(0) }
+            const summary = lines[lines.length - 1][1]
+            const m = /\|\s*(\d+)\s+skipped/.exec(summary)
+            console.log(m ? m[1] : '0')
+          ")
+          if [ "$SKIPPED" = "NA" ]; then
+            echo "::error::没解析到 vitest 的 Tests 汇总行，无法核对 skip 预算"
+            exit 1
+          fi
+          if [ "$SKIPPED" -gt 1 ]; then
+            echo "::error::skip 数量 $SKIPPED 超过预算 1（基线是 WG2-db-concurrency 的 electron e2e 那 1 条）"
+            exit 1
+          fi
+          echo "OK: 测试通过，skipped=$SKIPPED（预算 1）"
 
       - name: Build web assets
         run: npx vite build
@@ -80,22 +127,70 @@ jobs:
           npx cap add android
           npx cap sync android
 
+      - name: 'Harden AndroidManifest (B6: allowBackup=false)'
+        # `android/` 被 gitignore，CI 每次 `cap add` 现生成模板，模板默认 allowBackup="true"。
+        # 那会让 Google 云备份 / `adb backup` 把整个账本（Directory.Data + localStorage 快照）
+        # 带走，绕开应用锁。这里改完还要断言真的改到了（模板升级后 sed 可能不再匹配）。
+        run: |
+          set -euo pipefail
+          MANIFEST=android/app/src/main/AndroidManifest.xml
+          echo "--- before ---"
+          grep -n 'allowBackup' "$MANIFEST" || true
+          sed -i 's/android:allowBackup="true"/android:allowBackup="false"/' "$MANIFEST"
+          if ! grep -q 'android:allowBackup="false"' "$MANIFEST"; then
+            echo "::error::$MANIFEST 里没有 allowBackup=\"false\" —— Capacitor 模板可能变了，sed 没生效"
+            exit 1
+          fi
+          echo "--- after ---"
+          grep -n 'allowBackup' "$MANIFEST"
+
       - name: Inject version into Gradle
         run: |
           sed -i "s/versionCode .*/versionCode ${{ steps.ver.outputs.code }}/" android/app/build.gradle
           sed -i "s/versionName .*/versionName \"${{ steps.ver.outputs.version }}\"/" android/app/build.gradle
           grep -E 'versionCode|versionName' android/app/build.gradle
 
-      - name: Configure release signing
+      - name: Configure release signing (B1)
         id: signing
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          if [ -z "$KEYSTORE_BASE64" ]; then
+          set -euo pipefail
+          IS_TAG=no
+          case "$GITHUB_REF" in refs/tags/v*) IS_TAG=yes ;; esac
+
+          MISSING=""
+          if [ -z "${KEYSTORE_BASE64:-}" ]; then MISSING="$MISSING ANDROID_KEYSTORE_BASE64"; fi
+          if [ -z "${KEYSTORE_PASSWORD:-}" ]; then MISSING="$MISSING ANDROID_KEYSTORE_PASSWORD"; fi
+          if [ -z "${KEY_ALIAS:-}" ]; then MISSING="$MISSING ANDROID_KEY_ALIAS"; fi
+          if [ -z "${KEY_PASSWORD:-}" ]; then MISSING="$MISSING ANDROID_KEY_PASSWORD"; fi
+
+          if [ -n "$MISSING" ]; then
+            if [ "$IS_TAG" = "yes" ]; then
+              echo "::error::tag 发布缺少 keystore secret:$MISSING"
+              cat <<'MSG'
+          拒绝发布：这次是 tag 构建（正式版本），但签名用的 keystore secret 不全。
+
+          为什么不让它退化成 debug 签名：
+            debug 签名用的是全天下共用的 Android 测试私钥。一旦用户装上 debug 版，
+            以后换成正式 keystore 签名的包会因为签名不一致被系统拒绝覆盖安装，
+            用户必须卸载重装 —— 本地账本（Directory.Data/accounting.db）会随之删除，无法恢复。
+            这条不可逆，所以 tag 构建必须硬失败。
+
+          配置方法：docs/RELEASE.md §2（ANDROID_KEYSTORE_BASE64 / ANDROID_KEYSTORE_PASSWORD /
+          ANDROID_KEY_ALIAS / ANDROID_KEY_PASSWORD）。
+          MSG
+              exit 1
+            fi
+            echo "::warning::非 tag 构建且缺少 keystore secret:$MISSING → 退化为 debug 签名；产物名会带 -debugkey 后缀，禁止对外分发"
             echo "enabled=false" >> "$GITHUB_OUTPUT"
-            echo "::warning::ANDROID_KEYSTORE_BASE64 not set - falling back to debug signing. Installs signed with the debug key cannot be upgraded in place once you switch to a release key."
+            echo "apkSuffix=-debugkey" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+
           echo "$KEYSTORE_BASE64" | base64 -d > android/app/release.keystore
           cat >> android/app/build.gradle <<'EOF'
 
@@ -117,6 +212,7 @@ jobs:
           }
           EOF
           echo "enabled=true" >> "$GITHUB_OUTPUT"
+          echo "apkSuffix=" >> "$GITHUB_OUTPUT"
 
       - name: Build APK
         working-directory: android
@@ -137,7 +233,9 @@ jobs:
         run: |
           APK=$(find android/app/build/outputs/apk -name '*.apk' | head -n 1)
           if [ -z "$APK" ]; then echo "No APK produced"; exit 1; fi
-          OUT="FinBook-${{ steps.ver.outputs.version }}.apk"
+          # 非 tag 的自测包带 -debugkey 后缀，避免被当成正式版发出去（B1）
+          SUFFIX="${{ steps.signing.outputs.apkSuffix }}"
+          OUT="FinBook-${{ steps.ver.outputs.version }}${SUFFIX}.apk"
           cp "$APK" "$OUT"
           echo "path=$OUT" >> "$GITHUB_OUTPUT"
           ls -lh "$OUT"
@@ -146,25 +244,32 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: FinBook-APK
+          name: FinBook-APK${{ steps.signing.outputs.apkSuffix }}
           path: |
             ${{ steps.apk.outputs.path }}
             ${{ steps.apk.outputs.path }}.sha256
           if-no-files-found: error
+          # P2：90 天太长，构建产物只是自测用；对外长期留存的是 Release 资产。
+          retention-days: 30
 
       - name: Publish GitHub Release
+        # 只有 tag 会走这里；而 tag 构建已在 "Configure release signing" 里强制要求正式签名。
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           name: FinBook ${{ steps.ver.outputs.version }}
           tag_name: ${{ github.ref_name }}
           body: |
-            FinBook ${{ steps.ver.outputs.version }}
+            FinBook ${{ steps.ver.outputs.version }}（versionCode ${{ steps.ver.outputs.code }}）
 
             下载下面的 `FinBook-${{ steps.ver.outputs.version }}.apk`，在安卓手机上打开安装即可。
             校验：`sha256sum FinBook-${{ steps.ver.outputs.version }}.apk`
+
+            > 本包使用固定 release keystore 签名；同签名的后续版本可以直接覆盖升级、账本不丢。
+            > 换签名（包括从 debug 版切到本版）必须卸载重装，本地账本会被清空。
           files: |
             ${{ steps.apk.outputs.path }}
             ${{ steps.apk.outputs.path }}.sha256
+          fail_on_unmatched_files: true
           draft: false
           prerelease: false

@@ -8,8 +8,18 @@
  *
  * 本模块不碰 DOM / uni / Vue，只做取值与判断，便于在 vitest 里直接跑。
  */
+import { localDateString } from '@/utils/format'
 
 export const round2 = (n: number): number => Math.round(n * 100) / 100
+
+/**
+ * 表单默认日期 = **本地**今天（不是 UTC）。
+ * 旧实现用 `new Date().toISOString().slice(0,10)`：在北京时间 00:00–08:00 会算成昨天。
+ * 这里走 `utils/format` 的 `localDateString`（全仓唯一日期口径）。
+ */
+export function defaultTxDate(now: Date = new Date()): string {
+  return localDateString(now)
+}
 
 /** 严格 `YYYY-MM-DD`：既要是 10 位格式，也必须是真实存在的日历日。 */
 export function isValidDateStr(v: unknown): boolean {
@@ -233,6 +243,11 @@ export function validateTransactionForm(args: ValidateArgs): ValidationResult {
         }
       } else if (interest.present && interest.valid && round2(amount - interestV) <= 0) {
         errors.push('利息不能大于等于还款总额')
+      } else if (!interest.present && principal.present && principal.valid) {
+        // 填了本金没填利息 = 声明「无息」，本金必须正好等于还款总额，否则会静默存错数
+        if (Math.abs(round2(principal.value) - amount) >= 0.005) {
+          errors.push('未填利息时，本金必须等于还款总额')
+        }
       }
     }
   }
@@ -293,7 +308,8 @@ export function buildPayload(args: BuildPayloadArgs): any {
     accountId: form.accountId ? Number(form.accountId) : null,
     toAccountId: form.toAccountId ? Number(form.toAccountId) : null,
     note: form.note || null,
-    tagIds: form.tagIds && form.tagIds.length > 0 ? form.tagIds : undefined,
+    // 始终传数组：「未传 = 不动标签」「传空数组 = 清空标签」，两者必须可区分（D5）
+    tagIds: Array.isArray(form.tagIds) ? [...form.tagIds] : [],
     splits: splitMode
       ? form.splits.map(s => ({ subjectId: Number(s.subjectId) || 0, amount: round2(parseNumberField(s.amount).value) }))
       : undefined,
@@ -317,7 +333,7 @@ export function buildPayload(args: BuildPayloadArgs): any {
   return p
 }
 
-export type SubmitStatus = 'busy' | 'invalid' | 'saved' | 'error'
+export type SubmitStatus = 'busy' | 'invalid' | 'saved' | 'unchanged' | 'error'
 
 export interface SubmitResult {
   status: SubmitStatus
@@ -331,7 +347,29 @@ export interface SubmitArgs extends ValidateArgs {
   isSaving?: () => boolean
   /** 写提交锁。成功时**保持 true**，由导航完成方负责放锁。 */
   setSaving?: (v: boolean) => void
+  /**
+   * 编辑态的「打开时快照」。给了就会做无改动判定：
+   * 生成出的 payload 与它完全一致时直接返回 `unchanged`，**不发请求**。
+   * 这既避免了「没改也重建分录」的副作用，也挡住了 `valuation_adjust`
+   * 那种「重算差值为 0 → builder 抛『估值未发生变化』」的假错误。
+   */
+  originalPayload?: any
   submit: (payload: any) => Promise<unknown> | unknown
+}
+
+/** 稳定序列化：键排序、丢弃 undefined，用于比较两个 payload 是否等价。 */
+function canonicalJson(value: any): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`
+  if (value && typeof value === 'object') {
+    const keys = Object.keys(value).filter(k => value[k] !== undefined).sort()
+    return `{${keys.map(k => `${JSON.stringify(k)}:${canonicalJson(value[k])}`).join(',')}}`
+  }
+  return JSON.stringify(value === undefined ? null : value)
+}
+
+/** 两个 payload 是否语义等价（键序、undefined 键、数组顺序无关项都不影响）。 */
+export function payloadEquals(a: any, b: any): boolean {
+  return canonicalJson(a) === canonicalJson(b)
 }
 
 /**
@@ -361,6 +399,12 @@ export async function submitTransactionForm(args: SubmitArgs): Promise<SubmitRes
     return { status: 'invalid', errors: [e?.message || String(e)] }
   }
 
+  // 编辑态无改动：不发请求（避免重建分录 / 触发「估值未发生变化」这类假错误）
+  if (args.originalPayload !== undefined && payloadEquals(payload, args.originalPayload)) {
+    args.setSaving?.(false)
+    return { status: 'unchanged', payload }
+  }
+
   try {
     await args.submit(payload)
     return { status: 'saved', payload }
@@ -368,4 +412,194 @@ export async function submitTransactionForm(args: SubmitArgs): Promise<SubmitRes
     args.setSaving?.(false)
     return { status: 'error', message: e?.message || String(e), payload }
   }
+}
+
+// ---------------------------------------------------------------------------
+// 编辑态回填（R4 P1：只回填 9 个字段 → 工资/估值/处置/还款等类型存不进去或存错数）
+// ---------------------------------------------------------------------------
+
+export interface LoadedEntry {
+  subjectId: number
+  l3SubjectId?: number | null
+  direction: 'debit' | 'credit' | string
+  amount: number
+}
+
+export interface LoadedEditSource {
+  tx: {
+    id?: number
+    txType: string
+    txDate: string
+    amount: number
+    subjectId: number
+    l3SubjectId?: number | null
+    accountId?: number | null
+    toAccountId?: number | null
+    note?: string | null
+  }
+  /** journal_entries（用于反推个税/社保/待摊/押金/利息/资产原值） */
+  entries?: LoadedEntry[]
+  /** split_transactions */
+  splits?: { subjectId: number; amount: number; l3SubjectId?: number | null }[]
+  tagIds?: number[]
+  /** investment_lots（investment_buy 回填数量/单价） */
+  lot?: { quantity: number; unitCost: number } | null
+  /** depreciation_configs（asset_purchase 回填年限/残值） */
+  depreciationConfig?: { usefulMonths: number; residualValue: number } | null
+  /** 科目 id → code（识别 50801/50803/50804/14100/14200 这些系统科目） */
+  subjectCodes?: Map<number, string> | Record<string, string>
+  /** 科目 id → 显示名（`code name`） */
+  subjectLabels?: Map<number, string> | Record<string, string>
+  /** 账户 id → 名字 */
+  accountNames?: Map<number, string> | Record<string, string>
+}
+
+export interface EditFormState {
+  type: string
+  splitMode: boolean
+  form: TxFormState & Record<string, any>
+}
+
+function mapGet<K, V>(source: Map<K, V> | Record<string, V> | undefined, key: K): V | undefined {
+  if (!source) return undefined
+  if (source instanceof Map) return source.get(key)
+  return (source as Record<string, V>)[String(key)]
+}
+
+/**
+ * 从「库里的交易 + 分录 + 分拆 + 标签 + 批次/折旧配置」重建表单状态。
+ *
+ * 为什么必须读分录：`transactions` 只存 `amount`，工资的个税/社保、还款的利息、
+ * 预付的待摊/押金、处置的资产原值都只体现在 `journal_entries` 里。
+ * 不回填 → 编辑后按空值重建 → **静默把原交易覆盖成错的**（R4 的实测）。
+ */
+export function buildEditFormState(src: LoadedEditSource): EditFormState {
+  const tx = src.tx
+  const type = String(tx.txType || 'expense')
+  const entries = Array.isArray(src.entries) ? src.entries : []
+
+  const idToCode = new Map<number, string>()
+  const codeToId = new Map<string, number>()
+  if (src.subjectCodes instanceof Map) {
+    for (const [id, code] of src.subjectCodes) { idToCode.set(Number(id), String(code)); codeToId.set(String(code), Number(id)) }
+  } else if (src.subjectCodes) {
+    for (const [idStr, code] of Object.entries(src.subjectCodes)) {
+      idToCode.set(Number(idStr), String(code)); codeToId.set(String(code), Number(idStr))
+    }
+  }
+  void idToCode
+
+  const sumWhere = (pred: (e: LoadedEntry) => boolean): number =>
+    round2(entries.filter(pred).reduce((s, e) => s + (Number(e.amount) || 0), 0))
+  const debitOfSubjectCode = (code: string): number => {
+    const id = codeToId.get(code)
+    if (!id) return 0
+    return sumWhere(e => Number(e.subjectId) === id && e.direction === 'debit')
+  }
+
+  const subjectLabel = (id: number | null | undefined): string => {
+    if (!id) return ''
+    return mapGet(src.subjectLabels, Number(id)) ?? ''
+  }
+  const accountName = (id: number | null | undefined): string => {
+    if (!id) return ''
+    return mapGet(src.accountNames, Number(id)) ?? ''
+  }
+
+  const amount = round2(Number(tx.amount) || 0)
+  const form: any = {
+    txDate: String(tx.txDate ?? defaultTxDate()),
+    amount: String(tx.amount ?? ''),
+    subjectId: Number(tx.subjectId) || 0,
+    subjectName: subjectLabel(tx.subjectId),
+    l3SubjectId: tx.l3SubjectId ?? null,
+    l3SubjectName: tx.l3SubjectId
+      ? (accountName(tx.l3SubjectId) || subjectLabel(tx.l3SubjectId))
+      : '',
+    accountId: tx.accountId ?? null,
+    accountName: accountName(tx.accountId),
+    toAccountId: tx.toAccountId ?? null,
+    toAccountName: accountName(tx.toAccountId),
+    note: tx.note ?? '',
+    grossAmount: '',
+    taxAmount: '',
+    socialAmount: '',
+    quantity: '',
+    unitPrice: '',
+    interestAmount: '',
+    principalAmount: '',
+    originalCost: '',
+    marketValue: '',
+    depreciationMonths: '',
+    residualValue: '',
+    depositAmount: '',
+    prepaidAmount: '',
+    disposalProceeds: '',
+    disposalReason: '',
+    tagIds: [...(src.tagIds ?? [])],
+    splits: [] as { subjectId: number; subjectName: string; amount: string }[],
+  }
+
+  switch (type) {
+    case 'salary': {
+      form.grossAmount = String(amount)
+      form.taxAmount = String(debitOfSubjectCode('50803'))
+      form.socialAmount = String(debitOfSubjectCode('50804'))
+      break
+    }
+    case 'loan_repay': {
+      const interest = debitOfSubjectCode('50801')
+      form.interestAmount = String(interest)
+      form.principalAmount = String(round2(amount - interest))
+      break
+    }
+    case 'prepaid_amortize': {
+      form.prepaidAmount = String(debitOfSubjectCode('14100'))
+      form.depositAmount = String(debitOfSubjectCode('14200'))
+      break
+    }
+    case 'asset_dispose': {
+      // transactions.amount 存的是「处置收入」（builder 的 semanticAmount），
+      // 资产原值只在分录里：贷方记到被处置资产科目的合计。
+      const assetSubjectId = Number(tx.subjectId) || 0
+      const originalValue = sumWhere(
+        e => Number(e.subjectId) === assetSubjectId && e.direction === 'credit'
+      )
+      form.amount = String(originalValue > 0 ? originalValue : amount)
+      form.disposalProceeds = String(amount)
+      break
+    }
+    case 'valuation_adjust': {
+      form.marketValue = String(amount)
+      break
+    }
+    case 'investment_buy': {
+      if (src.lot) {
+        form.quantity = String(src.lot.quantity)
+        form.unitPrice = String(src.lot.unitCost)
+      }
+      break
+    }
+    case 'asset_purchase': {
+      if (src.depreciationConfig) {
+        form.depreciationMonths = String(src.depreciationConfig.usefulMonths)
+        form.residualValue = String(src.depreciationConfig.residualValue)
+      }
+      break
+    }
+    default:
+      break
+  }
+
+  const splits = Array.isArray(src.splits) ? src.splits : []
+  const splitMode = type === 'expense' && splits.length > 0
+  if (splitMode) {
+    form.splits = splits.map(s => ({
+      subjectId: Number(s.subjectId) || 0,
+      subjectName: subjectLabel(s.subjectId),
+      amount: String(round2(Number(s.amount) || 0)),
+    }))
+  }
+
+  return { type, splitMode, form }
 }

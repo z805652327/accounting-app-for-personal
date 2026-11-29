@@ -43,8 +43,13 @@
     </div>
 
     <div class="action-bar">
-      <el-button type="warning" @click="editTx">编辑</el-button>
-      <el-button type="error" @click="deleteTx">删除</el-button>
+      <template v-if="!isSystemVoucher">
+        <el-button type="warning" @click="editTx">编辑</el-button>
+        <el-button type="error" @click="deleteTx">删除</el-button>
+      </template>
+      <!-- v4：系统凭证（期初 / 年末结账）改了会让账本永久不平，仓储层已拒绝，
+           这里把入口直接收起来并告诉用户该去哪儿改，别让他点了才看到报错。 -->
+      <span v-else style="font-size:13px;color:#9E9790;line-height:1.6">{{ systemVoucherHint }}</span>
     </div>
   </div>
 </template>
@@ -63,6 +68,22 @@ import type { EditHistory } from '@/types'
 const tx = ref<TransactionDetail | null>(null)
 const entries = ref<JournalEntryWithSubject[]>([])
 const history = ref<EditHistory[]>([])
+
+/**
+ * v4 的 `transactions.source`：`manual` 以外的都是系统凭证（期初建账 / 年末结账 …）。
+ * 这类凭证改一条腿就会让全库借贷不平，仓储层已拒绝改/删，这里同步把入口收起来。
+ * `source` 由 `SELECT t.*` 带出来，但没进 `TransactionDetail` 类型，所以单独取。
+ */
+const isSystemVoucher = computed(() => {
+  const s = (tx.value as unknown as { source?: string } | null)?.source
+  return typeof s === 'string' && s.length > 0 && s !== 'manual'
+})
+const systemVoucherHint = computed(() => {
+  const s = (tx.value as unknown as { source?: string } | null)?.source
+  if (s === 'opening') return '这是「期初建账」凭证，不能在这里改或删；要调整请到「设置 → 资产初始化」'
+  if (s === 'year_end_close') return '这是「年末结账」凭证，不能在这里改或删；要重做请到「设置 → 年末结账」'
+  return '这是系统自动生成的凭证，不能在这里改或删'
+})
 /** 分录科目名：查不到时才退回 id，方便排查而不是静默显示内部编号 */
 function entrySubjectName(je: JournalEntryWithSubject): string {
   if (!je.subjectId) return '—'

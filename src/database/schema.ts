@@ -1,16 +1,18 @@
-// Schema v2 —— 单一事实源（契约见 docs/BUGS.md §1）
+// Schema v4 —— 单一事实源（契约见 docs/BUGS.md §1）
 //
 // 版本历史
 //   v1：首版。transactions 无 deleted_at；recurring_rules.frequency 只允许 3 值；
 //       amortization_schedules.l3_subject_id 的 FK 指向 accounting_subjects(id)（错表）。
 //   v2：DB-01..DB-05 修复后的结构（deleted_at / 频率 5 值 / amort FK→accounts / 6 索引）。
 //   v3：investment_lots 增加 transaction_id（批次归属交易，可空、无外键）+ idx_lots_tx。
+//   v4：transactions 增加 source（凭证来源，默认 'manual'）——系统凭证禁止被当普通交易编辑/删除。
 //
 // 文件结构
-//   SCHEMA_BASE_SQL         —— 表结构（v3 现行版）+ v1 索引。新库一次建成；老库升级时用来补齐缺失的表。
+//   SCHEMA_BASE_SQL         —— 表结构（v4 现行版）+ v1 索引。新库一次建成；老库升级时用来补齐缺失的表。
 //   SCHEMA_V2_SQL           —— v2 增量：6 个新索引（DB-05）。全部 IF NOT EXISTS。
 //   SCHEMA_V3_SQL           —— v3 增量：idx_lots_tx（investment_lots 按 transaction_id 反查）。
-//   SCHEMA_SQL              —— base + v2 + v3，兼容既有导入点（__tests__/setup.ts、H5 测试）。永远是完整 v3。
+//   SCHEMA_SQL              —— base + v2 + v3，兼容既有导入点（__tests__/setup.ts、H5 测试）。永远是完整 v4。
+//   SCHEMA_V3_SNAPSHOT_SQL  —— 冻结的 v3 快照（仅迁移测试，验证 v3 → v4）。
 //   SCHEMA_V1_SQL           —— 冻结的 v1 快照（仅迁移测试）。
 //   SCHEMA_V2_SNAPSHOT_SQL  —— 冻结的 v2 快照（仅迁移测试，验证 v2 → v3）。
 //
@@ -87,7 +89,7 @@ const T_TRANSACTIONS_V1 = `CREATE TABLE IF NOT EXISTS transactions (
   FOREIGN KEY (to_account_id) REFERENCES accounts(id)
 );`
 
-/** v2 版 transactions：新增 deleted_at（软删除时间，YYYY-MM-DD，NULL = 未删除） */
+/** v2 版 transactions：新增 deleted_at（软删除时间，YYYY-MM-DD，NULL = 未删除）；**冻结，仅用于 v1/v2 快照** */
 const T_TRANSACTIONS_V2 = `CREATE TABLE IF NOT EXISTS transactions (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   tx_type VARCHAR(20) NOT NULL,
@@ -108,6 +110,66 @@ const T_TRANSACTIONS_V2 = `CREATE TABLE IF NOT EXISTS transactions (
   FOREIGN KEY (account_id) REFERENCES accounts(id),
   FOREIGN KEY (to_account_id) REFERENCES accounts(id)
 );`
+
+/**
+ * v4 版 transactions：新增 `source`（凭证来源）。
+ *
+ * 为什么需要：期初建账 / 年末结账这类**系统凭证**不能当普通交易编辑或删除 ——
+ * 期初凭证一旦被删掉一条腿，账本就永久借贷不平（审查 R3 的 F1 实测 −5000）。
+ * `source` 让仓储层能拦住这类操作，同时保留"从哪来的"这个信息给 UI 和排障用。
+ *
+ * 取值约定（`TX_SOURCES`）：
+ *   manual                  用户手工记的账（默认值）
+ *   opening                 期初建账（SetupService）
+ *   year_end_close          年末结账
+ *   depreciation            折旧计提
+ *   amortization            摊销
+ *   recurring               定期记账生成
+ *   transfer_between_accounts 账户间划转（账户合并/删除时的余额转移）
+ */
+const T_TRANSACTIONS_V4 = `CREATE TABLE IF NOT EXISTS transactions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  tx_type VARCHAR(20) NOT NULL,
+  tx_date TEXT NOT NULL,
+  amount REAL NOT NULL,
+  subject_id INTEGER NOT NULL,
+  l3_subject_id INTEGER,
+  account_id INTEGER,
+  to_account_id INTEGER,
+  to_subject_id INTEGER,
+  note TEXT,
+  is_reconciled INTEGER NOT NULL DEFAULT 0,
+  is_deleted INTEGER NOT NULL DEFAULT 0,
+  deleted_at TEXT,
+  archived INTEGER NOT NULL DEFAULT 0,
+  source TEXT NOT NULL DEFAULT 'manual',
+  created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+  FOREIGN KEY (subject_id) REFERENCES accounting_subjects(id),
+  FOREIGN KEY (account_id) REFERENCES accounts(id),
+  FOREIGN KEY (to_account_id) REFERENCES accounts(id)
+);`
+
+/** 凭证来源常量（与 v4 的 `transactions.source` 对应） */
+export const TX_SOURCES = [
+  'manual',
+  'opening',
+  'year_end_close',
+  'depreciation',
+  'amortization',
+  'recurring',
+  'transfer_between_accounts',
+] as const
+export type TxSource = (typeof TX_SOURCES)[number]
+
+/** 系统凭证（不允许被当普通交易编辑/删除） */
+export const SYSTEM_TX_SOURCES: readonly TxSource[] = [
+  'opening',
+  'year_end_close',
+  'depreciation',
+  'amortization',
+  'recurring',
+  'transfer_between_accounts',
+]
 
 const T_JOURNAL_ENTRIES = `CREATE TABLE IF NOT EXISTS journal_entries (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -391,13 +453,13 @@ function ddl(...parts: string[]): string {
   return parts.filter(Boolean).join('\n\n') + '\n'
 }
 
-/** 某个版本的完整表清单（v2 / v3 只差 investment_lots 这一张） */
-function tableList(version: 2 | 3): string[] {
+/** 某个版本的完整表清单（v2 / v3 差 investment_lots；v4 再加 transactions.source） */
+function tableList(version: 2 | 3 | 4): string[] {
   return [
     T_APP_SETTINGS,
     T_ACCOUNTING_SUBJECTS,
     T_ACCOUNTS,
-    T_TRANSACTIONS_V2,
+    version >= 4 ? T_TRANSACTIONS_V4 : T_TRANSACTIONS_V2,
     T_JOURNAL_ENTRIES,
     amortizationSchedulesDdl(),
     T_DEPRECIATION_CONFIGS,
@@ -440,13 +502,13 @@ const SHARED_TABLES_V1 = [
 ]
 
 /**
- * v3 基线结构（表 + v1 索引），全部 IF NOT EXISTS。
- * 新库：一次建成完整 v3。
+ * v4 基线结构（表 + v1 索引），全部 IF NOT EXISTS。
+ * 新库：一次建成完整 v4。
  * 老库升级：只补齐缺失的表，既有表原样不动（结构改动由 migrations.ts 的 ALTER / 重建负责）。
  */
-export const SCHEMA_BASE_SQL = ddl(...tableList(3), INDEXES_V1)
+export const SCHEMA_BASE_SQL = ddl(...tableList(4), INDEXES_V1)
 
-/** 完整 v3 结构 —— 兼容既有导入点：__tests__/setup.ts、stores.test.ts、vue-components.test.ts */
+/** 完整 v4 结构 —— 兼容既有导入点：__tests__/setup.ts、stores.test.ts、vue-components.test.ts */
 export const SCHEMA_SQL = ddl(SCHEMA_BASE_SQL, SCHEMA_V2_SQL, SCHEMA_V3_SQL)
 
 /**
@@ -457,13 +519,21 @@ export const SCHEMA_SQL = ddl(SCHEMA_BASE_SQL, SCHEMA_V2_SQL, SCHEMA_V3_SQL)
 export const SCHEMA_V1_SQL = ddl(...SHARED_TABLES_V1, INDEXES_V1)
 
 /**
- * 冻结的 v2 快照（同样只在测试里用）：用来验证 `v2 → v3` 这条升级路径。
- * 与 v3 的唯一差别是 `investment_lots` 没有 `transaction_id`。
+ * 冻结的 v2 快照（同样只在测试里用）：用来验证 `v2 → v3/v4` 这条升级路径。
+ * 与 v3 的差别是 `investment_lots` 没有 `transaction_id`；与 v4 的差别是还多一个 `transactions.source`。
  */
 export const SCHEMA_V2_SNAPSHOT_SQL = ddl(
   ...tableList(2),
   INDEXES_V1,
   SCHEMA_V2_SQL
+)
+
+/** 冻结的 v3 快照：验证 `v3 → v4`（只差 `transactions.source`） */
+export const SCHEMA_V3_SNAPSHOT_SQL = ddl(
+  ...tableList(3),
+  INDEXES_V1,
+  SCHEMA_V2_SQL,
+  SCHEMA_V3_SQL
 )
 
 /** §1 要求的 6 个索引名，测试与排障用 */

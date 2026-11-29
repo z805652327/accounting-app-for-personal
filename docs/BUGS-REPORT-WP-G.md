@@ -553,3 +553,117 @@ npx vitest run                  → Test Files 73 passed (73) / Tests 1042 passe
 ```
 
 APK 不可用（本机缺 JDK 21 + Android SDK `platforms;android-36`/`build-tools;36.0.0`），只能由 CI 产出。
+
+---
+
+## 11. 第七轮：R5 审查的 CTE 绕过 + PIN 键混淆（BF-14）
+
+### 11.1 漏洞（R5 实测走通）
+
+`mainVerb()` 原来只取语句的第一个词，而 `WITH` 被放在 `READ_VERBS` 里 —— 于是任何 CTE 前缀都被当成「读」，直接放行到 `db.run()`：
+
+```sql
+-- 锁定态下、未经任何 PIN 校验：
+WITH x AS (SELECT 1) UPDATE app_settings SET value='ATTACKER_HASH' WHERE key='app_pin_hash'
+-- → app_pin_hash 真的被改成 ATTACKER_HASH（PIN 被换成攻击者的）
+
+WITH x AS (SELECT 1) DELETE FROM app_settings WHERE key IN ('app_pin_hash','app_pin_salt')
+-- → PIN 两行被删 → 下次启动 readPinState 返回 enabled:false → 应用锁凭空消失
+```
+
+同族第二处空子：PIN 键探测只认字面量 `app_pin…`，所以 `char(97,112,…)`、`'app_' || 'pin_hash'`、
+`key LIKE 'app_pin%'`、`substr(key,1,7)`、`x'6170705f…'` 都能绕过。
+
+### 11.2 修法
+
+**① 按真实主语句分类（`build/sql-guard.cjs`）**
+
+- 新增 `scanWords()`：词法扫描出每个标识符词元 **+ 所在括号深度**；字符串/引号标识符/注释里的词一律不计
+  （避免 `WHERE note = 'delete'` 被误判成写）。
+- `mainVerb()`：取 **depth 0** 的第一个 DML/SELECT 动词。CTE 体都在括号里（depth ≥ 1），
+  所以 `WITH … UPDATE/DELETE/INSERT` 的主语句动词能准确拿到；`WITH RECURSIVE`、多层 CTE 同样成立。
+- `hasNestedWrite()`：括号内出现 `INSERT/UPDATE/DELETE/REPLACE`（data-modifying CTE / 子查询里的 DML）
+  → 整条**升级为写**（保守）。
+- 解析不出主语句的 `WITH` → 抛 `CTE_UNRESOLVED`，不再放行。
+- `targetTable()` 改成不锚定语句开头，CTE 前缀的 DML 也能解析出目标表（否则 app_settings 专项检查会被绕开）。
+
+**② app_settings 写语句：白名单 + 禁动态拼键**
+
+- 键白名单：`db_version` / `setup_completed` / `app_pin` / `app_pin_hash` / `app_pin_salt`（覆盖账本全部真实写点）。
+- 出现动态构造键名的语法（`char(`、`||`、`substr(`、`substring(`、`replace(`、`printf(`、`format(`、
+  `upper(`、`lower(`、`hex(`、`quote(`、`cast(`、`LIKE`、`GLOB`）→ `PIN_KEY_OBFUSCATED`。
+- `INSERT … SELECT`（拿别的表/表达式喂 key）→ `APP_SETTINGS_EXPR`。
+- **键位置**必须是字面量或 `?`：`appSettingsKeyOperands()` 只解析 `key = …` / `key <> …` / `key IN (…)` /
+  `(key, value) VALUES (…)`，其它一律 `dynamic` → `PIN_KEY_OBFUSCATED`；十六进制 `x'…'` 因此也无效。
+- 保留原有两条：缺 WHERE 的 `UPDATE/DELETE app_settings` → `UNSCOPED_APP_SETTINGS`；写明文 `app_pin` → `PIN_PLAINTEXT_FORBIDDEN`。
+- `key <> 'db_version'`（恢复出厂设置保留版本号）仍放行 —— 负向删除、键仍是已知键；锁定态由 `LOCKED_WRITE` 挡住。
+
+**③ 键白名单只作用于「键位置」，不误伤值**：一开始把所有字面量都当键，`setPin` 的哈希值、
+`setup_completed` 的 `'1'` 都会变成"未知键"（功能被打死）。改成按位置解析后 7 种真实写语句全部放行。
+
+**④ 锁状态单向性**：guard API 只有 `check / setLocked / isLocked / closeDdlWindow / isDdlWindowOpen / snapshot`，
+没有 `unlock`/`reopen`/自愈入口；`check()` 无论放行还是拒绝都不改 `locked`；`snapshot()` 是拷贝。
+（渲染端能调 `setLocked(false)` 是主进程设计上的 `db-lock-state` IPC 面，不是 guard 内部旁路。）
+
+### 11.3 复现 → 拦截（真 sql.js，非 mock）
+
+```text
+改前（createGuard({ enforce:false }) + 真 sql.js 执行）：
+  WITH … UPDATE app_settings SET value='ATTACKER_HASH' WHERE key='app_pin_hash'
+    → [{app_pin_hash, ATTACKER_HASH}, {app_pin_salt, REAL_SALT}]      ← PIN 被换掉
+  WITH … DELETE FROM app_settings WHERE key IN ('app_pin_hash','app_pin_salt')
+    → PIN 行为空 = 应用锁消失
+
+改后（createGuard()，锁定态）：
+  [LOCKED_WRITE] 应用锁处于锁定状态，禁止任何写操作   → 库一字未动
+
+PIN 键混淆（非锁态下也拦）：
+  char(97,112,…)                    → [PIN_KEY_OBFUSCATED]
+  'app_' || 'pin_hash'              → [PIN_KEY_OBFUSCATED]
+  key LIKE 'app_pin%'               → [PIN_KEY_OBFUSCATED]
+  substr(key,1,7)                   → [PIN_KEY_OBFUSCATED]
+  key = x'6170705f…'                → [PIN_KEY_OBFUSCATED]
+  upper(key) = 'APP_PIN_HASH'       → [PIN_KEY_OBFUSCATED]
+  INSERT … SELECT 'app_pin_hash'    → [APP_SETTINGS_EXPR]
+  VALUES ('app_pin','111111')       → [PIN_PLAINTEXT_FORBIDDEN]
+  WHERE key = 'attacker_key'        → [APP_SETTINGS_KEY]
+  DELETE FROM app_settings（无 WHERE）→ [UNSCOPED_APP_SETTINGS]
+```
+
+### 11.4 合法语句不能被误杀（7 种，全部放行）
+
+```
+INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)      params: db_version     （migrations）
+INSERT INTO app_settings (key, value) VALUES ('setup_completed','1')
+  ON CONFLICT(key) DO UPDATE SET value = excluded.value                                   （setup.service）
+INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)      params: app_pin_hash   （setPin）
+INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)      params: app_pin_salt   （setPin）
+DELETE FROM app_settings WHERE key = ?                              params: app_pin        （setPin 清明文行）
+DELETE FROM app_settings WHERE key IN (?, ?, ?)                     params: 三个 PIN 键     （clearPin）
+DELETE FROM app_settings WHERE key <> 'db_version'                                         （恢复出厂设置）
+```
+
+`SELECT … FROM app_settings WHERE key IN (?,?,?)` 在**锁定态**仍放行（锁屏要读 PIN 状态），
+`SELECT … FROM transactions` 在锁定态仍被 `LOCKED_READ` 拒（回归未变）。
+
+### 11.5 顺带修掉的两条旧断言（都是别人改了契约）
+
+- `WG2-csp-capacitor.test.ts`：原来用假键 `'k'` 断言 app_settings 可写 —— 键白名单上线后改用真实键 `db_version`。
+- `WG2-db-concurrency.test.ts` ④：`build/db-io.cjs` 被 wp-b 改成 **fail-closed**（0 字节/读不清 → 抛 `ELEDGEREMPTY`，
+  不再当全新库）。测试随之改为断言「0 字节必须抛错、目录不能当文件」（补 `ENOTFILE`），语义比原来更严。
+
+### 11.6 验证
+
+```text
+npx tsc --noEmit                                → exit 0（0 error）
+npx vitest run WG4/WG-electron-guard/WG2*/WG3*  → 5 files / 103 passed | 1 skipped
+  WG4-cte-pin-bypass.test.ts                    39 passed（11 组 CTE 变体 + 11 组 PIN 混淆 +
+                                                锁单向性 4 条 + 合法 7 种 + 改前/改后对照）
+  WG-electron-guard.test.ts                     21 passed（原有断言全部保持）
+npx vitest run（全量）                           → 82 files / 1189 passed | 1 skipped；
+  红的 3 个文件（WA-migration 9 / WA2-migration-v4 1 / WE-depreciation 1）来自并行 agent 正在改的
+  src/database/migrations.ts（mtime 00:29:13）、schema.ts（00:28:08）、src/services/depreciation.service.ts（00:30:03）；
+  失败信息全是数值/结构断言，无任何 GuardError —— 与本轮无关。
+```
+
+未跑 `vite build`（按要求），未 commit / push。

@@ -290,7 +290,9 @@ import { useAccountStore } from '@/stores/accounts'
 import { useTransactionStore } from '@/stores/transactions'
 import { getDatabase } from '@/database/factory'
 import { TransactionRepository } from '@/repositories/transaction-repo'
-import { submitTransactionForm } from './add-form'
+import {
+  submitTransactionForm, buildPayload, buildEditFormState, defaultTxDate,
+} from './add-form'
 import type { AccountingSubject } from '@/types'
 import type { SideEffectWarning } from '@/services/journal-entry-builder'
 
@@ -323,7 +325,7 @@ const txTypeNames: Record<string, string> = {
 const formName = computed(() => txTypeNames[type.value] || type.value)
 
 const form = ref({
-  txDate: new Date().toISOString().slice(0, 10),
+  txDate: defaultTxDate(),
   amount: '',
   subjectId: 0 as number,
   subjectName: '',
@@ -354,6 +356,17 @@ const form = ref({
   splits: [] as { subjectId: number; subjectName: string; amount: string }[],
 })
 
+/** 校验/提交共用同一个上下文（科目/账户白名单） */
+function formContext() {
+  return {
+    subjectIds: new Set(subjectStore.subjects.map(s => s.id)),
+    accountIds: new Set(accountStore.accounts.map(a => a.id)),
+  }
+}
+
+/** 打开编辑页时的 payload 快照：用于「没改就不发请求」（R4） */
+const originalPayload = ref<any>(undefined)
+
 onLoad(async (opt) => {
   try {
     await Promise.all([subjectStore.load(), accountStore.load()])
@@ -363,26 +376,76 @@ onLoad(async (opt) => {
   console.log('Accounts loaded:', accountStore.accounts.length)
   loadTags()
   if (opt?.type) type.value = opt.type
-  if (opt?.id) {
-    editId.value = Number(opt.id)
-    const db = await getDatabase()
-    const repo = new TransactionRepository(db)
-    const tx = await repo.findById(editId.value)
-    if (tx) {
-      form.value.txDate = tx.txDate
-      form.value.amount = String(tx.amount)
-      form.value.subjectId = tx.subjectId
-      form.value.l3SubjectId = tx.l3SubjectId
-      form.value.accountId = tx.accountId
-      form.value.toAccountId = tx.toAccountId
-      form.value.note = tx.note || ''
-      const sub = subjectStore.getById(tx.subjectId)
-      form.value.subjectName = sub ? `${sub.code} ${sub.name}` : ''
-      const acc = accountStore.getById(tx.accountId || 0)
-      form.value.accountName = acc ? `${acc.name}` : ''
-      const toAcc = accountStore.getById(tx.toAccountId || 0)
-      form.value.toAccountName = toAcc ? `${toAcc.name}` : ''
+  if (!opt?.id) return
+
+  editId.value = Number(opt.id)
+  const db = await getDatabase()
+  const repo = new TransactionRepository(db)
+  const tx = await repo.findById(editId.value)
+  if (!tx) return
+
+  // R4 P1：编辑态必须把**所有**业务字段回填，否则工资/估值/处置/还款等类型
+  // 会按空值重建，静默把原交易覆盖成错的。
+  const txId = editId.value
+  const entries = await repo.getJournalEntries(txId)
+  const splits = await db.query<{ subjectId: number; amount: number; l3SubjectId: number | null }>(
+    `SELECT subject_id AS subjectId, amount, l3_subject_id AS l3SubjectId
+       FROM split_transactions WHERE transaction_id = ? ORDER BY sort_order`,
+    [txId]
+  )
+  const tagRows = await db.query<{ tagId: number }>(
+    'SELECT tag_id AS tagId FROM transaction_tags WHERE transaction_id = ?', [txId]
+  )
+
+  let lot: { quantity: number; unitCost: number } | null = null
+  if (tx.txType === 'investment_buy') {
+    lot = await db.queryOne<{ quantity: number; unitCost: number }>(
+      'SELECT quantity, unit_cost AS unitCost FROM investment_lots WHERE transaction_id = ? LIMIT 1',
+      [txId]
+    )
+  }
+  let depreciationConfig: { usefulMonths: number; residualValue: number } | null = null
+  if (tx.txType === 'asset_purchase') {
+    // builder 会把「资产账户」回填到 transactions.l3_subject_id（JE-12），折旧配置按它挂；
+    // 老数据可能只挂在 accountId 上，所以两个都试。
+    const targetAccountId = tx.l3SubjectId ?? tx.accountId
+    if (targetAccountId) {
+      try {
+        depreciationConfig = await db.queryOne<{ usefulMonths: number; residualValue: number }>(
+          'SELECT useful_months AS usefulMonths, residual_value AS residualValue FROM depreciation_configs WHERE account_id = ?',
+          [targetAccountId]
+        )
+      } catch { depreciationConfig = null }
     }
+  }
+
+  const state = buildEditFormState({
+    tx: tx as any,
+    entries: entries as any,
+    splits,
+    tagIds: tagRows.map(r => Number(r.tagId)),
+    lot,
+    depreciationConfig,
+    subjectCodes: new Map(subjectStore.subjects.map(s => [s.id, s.code])),
+    subjectLabels: new Map(subjectStore.subjects.map(s => [s.id, `${s.code} ${s.name}`])),
+    accountNames: new Map(accountStore.accounts.map(a => [a.id, a.name])),
+  })
+
+  // 类型以库里的为准（URL 上的 type 可能是错的/缺的）
+  type.value = state.type
+  splitMode.value = state.splitMode
+  form.value = { ...form.value, ...state.form } as typeof form.value
+
+  try {
+    originalPayload.value = buildPayload({
+      form: form.value as any,
+      type: type.value,
+      splitMode: splitMode.value,
+      ctx: formContext(),
+    })
+  } catch {
+    // 历史脏数据（例如科目已被删）→ 不回填快照，照常允许用户修正后保存
+    originalPayload.value = undefined
   }
 })
 
@@ -588,10 +651,9 @@ async function save() {
     form: form.value as any,
     type: type.value,
     splitMode: splitMode.value,
-    ctx: {
-      subjectIds: new Set(subjectStore.subjects.map(s => s.id)),
-      accountIds: new Set(accountStore.accounts.map(a => a.id)),
-    },
+    ctx: formContext(),
+    // 编辑态：与打开时快照一致 → 不发请求（避免重建分录 / 「估值未发生变化」假错误）
+    originalPayload: isEdit.value ? originalPayload.value : undefined,
     isSaving: () => saving.value,
     setSaving: (v: boolean) => { saving.value = v },
     submit: async (payload: any) => {
@@ -606,6 +668,11 @@ async function save() {
   })
 
   if (res.status === 'busy') return
+
+  if (res.status === 'unchanged') {
+    uni.showToast({ title: '未做任何修改', icon: 'none' })
+    return
+  }
 
   if (res.status === 'invalid') {
     const errs = res.errors || []

@@ -17,6 +17,14 @@ export interface SetupInput {
   liabilities: SetupAccountInput[]
 }
 
+/** 期初凭证里的一条腿（合并进同一张平衡凭证） */
+interface OpeningLeg {
+  subjectId: number
+  accountId: number | null
+  direction: 'debit' | 'credit'
+  amount: number
+}
+
 const round2 = (n: number) => Math.round((n || 0) * 100) / 100
 
 /**
@@ -68,6 +76,14 @@ export class SetupService {
    *   不再写 `debit amount=-1000` 这种负金额分录；
    * - 余额为 0 的行只建账户、**不写 0 元凭证**；
    * - 已初始化过直接拒绝（幂等守卫），避免连点两次把期初记两遍。
+   *
+   * 审查 R3 的 F1（P0，账本永久不平）：旧实现给**每个账户**写一条单腿分录、再给净资产写一条单腿分录，
+   * 于是 4/4 凭证借贷不等；用户在交易列表里删掉/改写其中任意一条，全库借贷就差一个账户的金额，
+   * 资产负债表永久不平（实测差 5000）。
+   * 现在改成 **一次建账 = 一张平衡凭证**（`tx_type='opening'`、`source='opening'`）：
+   * 所有账户腿 + 一条 301 净资产腿，逐笔借贷相等，且被仓储层保护（不能当普通交易改/删）。
+   * 选 `tx_type='opening'` 而不是 `'transfer'`：`ReportGenerator.classifyCashFlow('opening')` 返回 null，
+   * 期初只影响现金流表的 `openingCash`，不会被误算成经营/筹资流入。
    */
   async execute(input: SetupInput): Promise<void> {
     if (await this.isSetupComplete()) {
@@ -88,47 +104,51 @@ export class SetupService {
     const txDate = localDateString(new Date(now.getFullYear(), now.getMonth(), 0))
 
     await this.db.transaction(async () => {
-      let totalAssets = 0
-      let totalLiabilities = 0
+      const legs: OpeningLeg[] = []
 
       for (const acc of assets) {
         const accountId = await this.createAccount(accountRepo, acc)
-        await this.postOpening({
-          subjectId: acc.subjectId,
-          accountId,
-          balance: acc.balance,
-          baseDirection: 'debit',   // 资产正常在借方
-          txDate,
-        })
-        totalAssets += acc.balance
+        legs.push(...this.openingLegs(acc, accountId, 'debit'))
       }
 
       for (const acc of liabilities) {
         const accountId = await this.createAccount(accountRepo, acc)
-        await this.postOpening({
-          subjectId: acc.subjectId,
-          accountId,
-          balance: acc.balance,
-          baseDirection: 'credit',  // 负债正常在贷方
-          txDate,
-        })
-        totalLiabilities += acc.balance
+        legs.push(...this.openingLegs(acc, accountId, 'credit'))
       }
 
-      const netEquity = round2(totalAssets - totalLiabilities)
-      if (netEquity !== 0) {   // 净资产为 0 时没有期初权益分录
-        const eqTxId = await this.db.insert(
-          `INSERT INTO transactions (tx_type, tx_date, amount, subject_id, note)
-           VALUES ('transfer', ?, ?, ?, '期初净资产（自动计算）')`,
-          [txDate, Math.abs(netEquity), equitySubjectId]
-        )
+      // 净资产腿 = 借方合计 − 贷方合计（正 → 贷 301，负 → 借 301）
+      const totalDr = round2(legs.filter(l => l.direction === 'debit').reduce((s, l) => s + l.amount, 0))
+      const totalCr = round2(legs.filter(l => l.direction === 'credit').reduce((s, l) => s + l.amount, 0))
+      const netEquity = round2(totalDr - totalCr)
+      if (netEquity !== 0) {
+        legs.push({
+          subjectId: equitySubjectId,
+          accountId: null,
+          direction: netEquity > 0 ? 'credit' : 'debit',
+          amount: Math.abs(netEquity),
+        })
+      }
 
-        await this.db.insert(
-          `INSERT INTO journal_entries (transaction_id, subject_id, direction, amount, entry_date)
-           VALUES (?, ?, ?, ?, ?)`,
-          [eqTxId, equitySubjectId, netEquity > 0 ? 'credit' : 'debit',
-           Math.abs(netEquity), txDate]
+      // 防御：一张凭证必须自平。算错就在这里炸掉，绝不让不平的凭证落库。
+      const dr = round2(legs.filter(l => l.direction === 'debit').reduce((s, l) => s + l.amount, 0))
+      const cr = round2(legs.filter(l => l.direction === 'credit').reduce((s, l) => s + l.amount, 0))
+      if (Math.abs(dr - cr) >= 0.005) {
+        throw new Error(`期初凭证借贷不平：Σdebit=${dr} / Σcredit=${cr}（差 ${round2(dr - cr)}）`)
+      }
+
+      if (legs.length > 0) {
+        const txId = await this.db.insert(
+          `INSERT INTO transactions (tx_type, tx_date, amount, subject_id, note, source)
+           VALUES ('opening', ?, ?, ?, '期初余额', 'opening')`,
+          [txDate, dr, equitySubjectId]
         )
+        for (const leg of legs) {
+          await this.db.insert(
+            `INSERT INTO journal_entries (transaction_id, account_id, subject_id, direction, amount, entry_date)
+             VALUES (?, ?, ?, ?, ?, ?)`,
+            [txId, leg.accountId, leg.subjectId, leg.direction, leg.amount, txDate]
+          )
+        }
       }
 
       // 审查 A/P2-3：完成标志落 app_settings（不依赖分录存在性），
@@ -143,36 +163,21 @@ export class SetupService {
   // ── 内部工具 ────────────────────────────────────────────────
 
   /**
-   * 写一条期初余额交易 + 分录。金额永远取正、方向按「类型基准方向 × 余额符号」决定：
+   * 单张账户卡 → 一条期初腿（金额永远取正、方向按「类型基准方向 × 余额符号」决定）：
    * 资产 -1000 → 贷 1000（资产减少）；负债 -1000 → 借 1000（负债减少）。
-   * 余额为 0 时直接跳过（不写 0 元凭证）。
+   * 余额为 0 时返回空数组（不写 0 元腿）。
+   *
+   * 注意：这里**不再单独写交易** —— 所有腿会合并进同一张平衡凭证（审查 R3 的 F1）。
    */
-  private async postOpening(params: {
-    subjectId: number
-    accountId: number
-    balance: number
-    baseDirection: 'debit' | 'credit'
-    txDate: string
-  }): Promise<void> {
-    const amount = round2(Math.abs(params.balance))
-    if (!(amount > 0)) return   // 0 余额：只建账户
+  private openingLegs(acc: SetupAccountInput, accountId: number, baseDirection: 'debit' | 'credit'): OpeningLeg[] {
+    const amount = round2(Math.abs(acc.balance))
+    if (!(amount > 0)) return []   // 0 余额：只建账户
 
-    const direction = params.balance >= 0
-      ? params.baseDirection
-      : (params.baseDirection === 'debit' ? 'credit' : 'debit')
+    const direction: 'debit' | 'credit' = acc.balance >= 0
+      ? baseDirection
+      : (baseDirection === 'debit' ? 'credit' : 'debit')
 
-    // 审查 A/P2-4：期初不是现金流，用 'transfer'（与「年末结账」同一约定），
-    // 现金流分类器对它返回 null → 期初只落在 openingCash。
-    const txId = await this.db.insert(
-      `INSERT INTO transactions (tx_type, tx_date, amount, subject_id, account_id, note)
-       VALUES ('transfer', ?, ?, ?, ?, '期初余额')`,
-      [params.txDate, amount, params.subjectId, params.accountId]
-    )
-    await this.db.insert(
-      `INSERT INTO journal_entries (transaction_id, account_id, subject_id, direction, amount, entry_date)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-      [txId, params.accountId, params.subjectId, direction, amount, params.txDate]
-    )
+    return [{ subjectId: acc.subjectId, accountId, direction, amount }]
   }
 
   /** 校验 + 跳过完全空白的行；返回可直接入库的数据 */

@@ -69,10 +69,31 @@ const withDbLock = createLock()
 
 let ioCache = null
 
+/**
+ * 初始化失败原因（R2-02 fail-closed）。
+ *
+ * 非 null 时表示「账本文件存在但读不清」：此时**不建空库、不落盘**，
+ * 让每个 db-* IPC 处理器抛这个错误，渲染端的 `getDatabase()` 会 reject，
+ * App.vue 走 `status='error'` + 「重试」分支（那里已有 UI）。
+ * 这条路径是 R2 审查实测出来的：旧实现把 EBUSY 折成 null，随后第一次落盘
+ * 把 16384 字节的真账本写成 96 字节的空库。
+ */
+let initError = null
+
 /** 按当前 dbPath 取 IO 助手；dbPath 变了（select-db-path）就重建 */
 function dbIo() {
   if (!ioCache || ioCache.dbPath !== dbPath) ioCache = createDbIo({ dbPath })
   return ioCache
+}
+
+/** 每个 db-* 处理器入口调用：初始化失败 / 尚未初始化都直接抛给渲染端 */
+function assertDbReady() {
+  if (initError) {
+    const err = new Error(`账本无法打开：${initError.message}`)
+    err.code = initError.code || 'ELEDGER'
+    throw err
+  }
+  if (!db) throw new Error('账本尚未初始化')
 }
 
 async function initDatabase() {
@@ -80,15 +101,29 @@ async function initDatabase() {
   const SQL = await initSqlJs({
     locateFile: file => path.join(__dirname, '../node_modules/sql.js/dist/', file)
   })
-  // loadBytes：文件不存在或 0 字节都返回 null（当全新库），绝不用空库覆盖老库
-  const saved = dbIo().loadBytes()
+
+  let saved
+  try {
+    // 严格版：只有 ENOENT 返回 null；0 字节 / EBUSY / EACCES 一律抛错
+    saved = dbIo().loadBytes()
+  } catch (e) {
+    // fail-closed：保持 db = null（后续写操作既不会建空库也不会落盘）
+    db = null
+    initError = e
+    console.error('[FinBook] 账本文件无法读取，已停止读写以免覆盖原数据：', e && e.message)
+    return false
+  }
+
+  initError = null
   db = saved ? new SQL.Database(new Uint8Array(saved)) : new SQL.Database()
   db.run('PRAGMA journal_mode=WAL')
   applyPragmas(db)
+  return true
 }
 
 function saveDatabase() {
-  if (!db) return
+  // 初始化失败时绝不能落盘：那会把"读不清"变成"用空库覆盖"
+  if (!db || initError) return
   const data = db.export()
   // export() 换连接 → PRAGMA 已归零，必须紧跟重设（顺序不能挪到写文件之后以外的地方）
   applyPragmas(db)
@@ -100,6 +135,7 @@ function saveDatabase() {
 
 ipcMain.handle('db-execute', (_, sql, params) =>
   withDbLock(() => {
+    assertDbReady()
     guardedCheck(sql, params, 'execute')
     const s = String(sql).trim().toUpperCase()
     if (s === 'BEGIN') inTransaction = true
@@ -111,6 +147,7 @@ ipcMain.handle('db-execute', (_, sql, params) =>
 
 ipcMain.handle('db-query', (_, sql, params) =>
   withDbLock(() => {
+    assertDbReady()
     guardedCheck(sql, params, 'query')
     const stmt = db.prepare(sql)
     if (params) stmt.bind(params)
@@ -132,6 +169,7 @@ ipcMain.handle('db-query', (_, sql, params) =>
 
 ipcMain.handle('db-insert', (_, sql, params) =>
   withDbLock(() => {
+    assertDbReady()
     guardedCheck(sql, params, 'insert')
     let stmt
     try {
@@ -427,5 +465,6 @@ app.whenReady().then(() => {
 app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow() })
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit() })
 app.on('will-quit', () => { if (db) { saveDatabase(); db.close() } })
+
 
 

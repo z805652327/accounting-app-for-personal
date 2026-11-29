@@ -110,39 +110,41 @@ describe('WF1 sha256Hex', () => {
 // hashPin / verifyPin
 // ---------------------------------------------------------------------------
 describe('WF1 hashPin / verifyPin', () => {
-  it('round-trips the correct PIN', () => {
+  it('round-trips the correct PIN', async () => {
     const salt = randomSalt()
-    const hash = hashPin('123456', salt)
-    expect(verifyPin('123456', { hash, salt })).toBe(true)
+    const hash = await hashPin('123456', salt)
+    expect(await verifyPin('123456', { hash, salt })).toBe(true)
   })
 
-  it('rejects wrong PIN and wrong salt', () => {
+  it('rejects wrong PIN and wrong salt', async () => {
     const salt = randomSalt()
-    const hash = hashPin('123456', salt)
-    expect(verifyPin('654321', { hash, salt })).toBe(false)
-    expect(verifyPin('12345', { hash, salt })).toBe(false)
-    expect(verifyPin('123456', { hash, salt: randomSalt() })).toBe(false)
+    const hash = await hashPin('123456', salt)
+    expect(await verifyPin('654321', { hash, salt })).toBe(false)
+    expect(await verifyPin('12345', { hash, salt })).toBe(false)
+    expect(await verifyPin('123456', { hash, salt: randomSalt() })).toBe(false)
   })
 
-  it('never stores the raw PIN in the hash', () => {
+  it('never stores the raw PIN in the hash', async () => {
     const salt = randomSalt()
-    const hash = hashPin('123456', salt)
+    const hash = await hashPin('123456', salt)
     expect(hash).not.toContain('123456')
     expect(hash).toMatch(/^[0-9a-f]{64}$/)
   })
 
-  it('produces different hashes for the same PIN with different salts', () => {
+  it('produces different hashes for the same PIN with different salts', async () => {
     const s1 = randomSalt()
     const s2 = randomSalt()
     expect(s1).not.toBe(s2)
-    expect(hashPin('123456', s1)).not.toBe(hashPin('123456', s2))
-    expect(hashPin('123456', s1)).toBe(hashPin('123456', s1))
+    const h1 = await hashPin('123456', s1)
+    const h2 = await hashPin('123456', s2)
+    expect(h1).not.toBe(h2)
+    expect(await hashPin('123456', s1)).toBe(h1)
   })
 
-  it('rejects null / empty records', () => {
-    expect(verifyPin('123456', null)).toBe(false)
-    expect(verifyPin('123456', { hash: '', salt: '' })).toBe(false)
-    expect(verifyPin('123456', { hash: 'deadbeef', salt: '' })).toBe(false)
+  it('rejects null / empty records', async () => {
+    expect(await verifyPin('123456', null)).toBe(false)
+    expect(await verifyPin('123456', { hash: '', salt: '' })).toBe(false)
+    expect(await verifyPin('123456', { hash: 'deadbeef', salt: '' })).toBe(false)
   })
 
   it('randomSalt returns hex of the requested size and is unpredictable', () => {

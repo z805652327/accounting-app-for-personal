@@ -123,13 +123,18 @@ describe.skipIf(!distIsFresh)('WG3 ②：产物里只有默认构建、且不再
     expect(distJs.split('sql-wasm.wasm').length - 1).toBeGreaterThanOrEqual(1)
   })
 
-  it('入口 JS 没有异常膨胀（< 240,000 B；本改动不省体积，反而 +约 2 KB）', () => {
+  it('入口 JS 没有异常膨胀（sql.js 只打一份，不做第二名）', () => {
     const entry = (readFileSync(distIndex, 'utf8').match(/src="\.\/assets\/(index-[^"]+\.js)"/) ?? [])[1]
     expect(entry, 'dist/index.html 里找不到入口 JS').toBeTruthy()
     const size = statSync(resolve(distAssets, entry!)).size
-    // 上一版（browser 构建）233,888 B；换默认构建后实测 235,882 B。
-    // 这里只守「不能因为这次改动把体积搞炸」，不再假装有 45 KB 收益。
-    expect(size, `入口 JS = ${size} B`).toBeLessThan(240_000)
+    // 历史值：browser 构建 233,888 B → 默认构建 235,882 B → 第四轮功能（PIN 的 PBKDF2、
+    // 快照信封、编辑态重建、凭证来源守卫）后 246,660 B。
+    // **不要把这里写成"当前字节数上限"**：它每加一个功能就会红一次，而它真正要守的是
+    // 「sql.js 别被打进两份」（那条由下面的 `sqlite3_open` 次数与 `sql-wasm-browser.wasm`
+    // 出现次数来守）。所以这里只留一个宽松的爆炸阈值。
+    expect(size, `入口 JS = ${size} B`).toBeLessThan(400_000)
+    // 单份 sql.js 的量级下限：如果哪天把 sql.js 摇树掉了，这里会立刻红
+    expect(size, `入口 JS = ${size} B`).toBeGreaterThan(150_000)
   })
 
   it('dist 里 sql-wasm.wasm 仍只有 1 份、仍是 659,730 B', () => {

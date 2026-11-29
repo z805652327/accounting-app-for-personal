@@ -60,9 +60,14 @@ describe('审查 E：应用锁与落盘可见性', () => {
     const src = read('src/stores/security.ts')
     expect(src).toContain('corrupted: true')
     expect(src).toMatch(/if \(hash \|\| salt\)/)
-    expect(src).toMatch(/if \(state\.corrupted\) return false/)
+    // R5 起校验逻辑收敛到 verifyPinFromDbDetailed：corrupted 分支必须落到「不放行」，
+    // 不能再写成 `if (state.corrupted) return false` 那种单行形态，所以按语义断言。
+    // 行为级锁在 src/__tests__/WI3-pin-kdf.test.ts 的「fail-closed 语义不许退化」三条。
+    expect(src).toMatch(/state\.corrupted\)\s*\{[\s\S]{0,240}?ok = false/)
     // 不能再出现"只有一半就当成未启用"的分支
     expect(src).not.toMatch(/\n\s*if \(hash \|\| salt\)\s*return \{ enabled: false \}/)
+    // KDF 加固后仍然不允许把明文 PIN 当密码直接比对（必须有哈希校验路径）
+    expect(src).toMatch(/verifyPin\(input, state\.record, state\.kdf\)/)
   })
 
   it('E-P2 启动失败必须进显式错误页，不能吞掉后进 ready', () => {

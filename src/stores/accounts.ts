@@ -65,12 +65,13 @@ export const useAccountStore = defineStore('accounts', () => {
       const accDirection = isAsset ? 'debit' : 'credit'
       const equityDirection = isAsset ? 'credit' : 'debit'
 
-      // 期初余额不是现金流：用 'transfer'（非现金结转）而不是 income/expense，
-      // 否则现金流量表会把它算成经营活动流入。与 setup.service / 年末结账保持同一约定。
+      // 期初余额不是现金流，也不是"转账"：用 tx_type='opening'（classifyCashFlow 对它返回 null），
+      // 与 setup.service 的一次建账保持一致。以前用 'transfer'，对方腿是 301(equity) 会被
+      // classifyTransferLegs 判成 financing → 当月新建账户的期初被算成"筹资流入"，现金净增额虚高。
       const txId = await db.insert(
-        `INSERT INTO transactions (tx_type, tx_date, amount, subject_id, account_id, note)
-         VALUES (?, ?, ?, ?, ?, '期初余额')`,
-        ['transfer', openingDate, absAmount, data.subjectId, id]
+        `INSERT INTO transactions (tx_type, tx_date, amount, subject_id, account_id, note, source)
+         VALUES (?, ?, ?, ?, ?, '期初余额', 'opening')`,
+        ['opening', openingDate, absAmount, data.subjectId, id]
       )
       await db.insert(
         `INSERT INTO journal_entries (transaction_id, account_id, subject_id, direction, amount, entry_date)

@@ -203,8 +203,11 @@ describe('WP-E 首次初始化（DP-10 / DP-11）', () => {
     expect(accounts.length).toBe(1)
 
     const txs = await db.query<any>('SELECT * FROM transactions')
-    // 账户期初 + 期初净资产对冲
-    expect(txs.length).toBe(2)
+    // R3-F1（P0）后：一次建账 = **一张平衡凭证**（账户腿 + 301 净资产腿在同一张凭证里），
+    // 不再是「账户期初 + 期初净资产对冲」两张单腿凭证（那两张各自借贷不等，删一条账就永久不平）。
+    expect(txs.length).toBe(1)
+    expect(txs[0].txType, '期初用 opening 类型，现金流分类器对它返回 null').toBe('opening')
+    expect(txs[0].source, '期初是系统凭证，仓储层禁止当普通交易改/删').toBe('opening')
     // 审查 C/P2：金额永远取正，方向由「类型基准方向 × 余额符号」决定
     expect(txs.every((t: any) => t.amount > 0), '不允许出现负金额交易').toBe(true)
 

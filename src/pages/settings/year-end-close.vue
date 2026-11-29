@@ -155,8 +155,8 @@ async function doClose() {
     // 整段（交易 + 两条分录 + 编辑历史）必须原子：中途失败不能留下单腿分录
     await db.transaction(async () => {
       const txId = await db.insert(
-        `INSERT INTO transactions (tx_type, tx_date, amount, subject_id, note)
-         VALUES ('transfer', ?, ?, ?, '年末结账')`,
+        `INSERT INTO transactions (tx_type, tx_date, amount, subject_id, note, source)
+         VALUES ('transfer', ?, ?, ?, '年末结账', 'year_end_close')`,
         [dateStr, amount, eq302Id]
       )
       // 盈利年度：Dr 302（冲掉已结转的对手方）/ Cr 301（转入期初净资产）

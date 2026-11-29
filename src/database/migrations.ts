@@ -12,12 +12,13 @@ import { seedDatabase } from './seed'
  * 当前 schema 版本。迁移链：
  *   v1 → v2：deleted_at + 频率 5 值 + amort FK→accounts + 6 索引（DB-01/02/03/05）
  *   v2 → v3：investment_lots.transaction_id + idx_lots_tx
- *   v1 → v3：上面两步依次执行（同一条链，天然幂等）
+ *   v3 → v4：transactions.source + 修复历史「单腿期初凭证」+ 系统凭证打标
+ *   v1 → v4：上面各步依次执行（同一条链，天然幂等、可重入）
  *
  * DB-01 的根因：旧实现在「建表 + seed」之后才读版本号，而且版本块里没有任何升级语句，
  * 于是 `ALTER TABLE ... ADD COLUMN` 对老库永不生效。现在顺序反过来：先读版本 → 按版本走迁移。
  */
-export const DB_VERSION = 3
+export const DB_VERSION = 4
 
 const VERSION_KEY = 'db_version'
 
@@ -286,6 +287,208 @@ async function addLotTransactionId(db: IDatabase): Promise<void> {
   // 不回填：见上面的说明（历史批次无法推断归属）
 }
 
+// ============================================================
+// v3 → v4：transactions.source + 历史单腿期初凭证修复
+// ============================================================
+
+const OPENING_NOTE = '%期初%'
+
+function round2(n: number): number {
+  const v = Math.round((n || 0) * 100) / 100
+  return v === 0 ? 0 : v
+}
+
+/** v4：transactions 增加 `source`（默认 'manual'），老数据语义不变 */
+async function addSourceColumn(db: IDatabase): Promise<void> {
+  if (!(await tableExists(db, 'transactions'))) return
+  const cols = await tableColumns(db, 'transactions')
+  if (cols.includes('source')) return
+  try {
+    await db.execute("ALTER TABLE transactions ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'")
+  } catch (e) {
+    if (!/duplicate column/i.test(String((e as Error)?.message ?? e))) throw e
+  }
+}
+
+/**
+ * R3-F1 修复：老版本 `SetupService` 把期初建账写成「每个账户一条单腿凭证 + 一条期初净资产单腿凭证」，
+ * 4/4 凭证借贷不等；用户删/改其中任意一条，账本就永久不平（审查 R3 实测全库差 5000）。
+ *
+ * 修复策略（按 `tx_date` 分组，整组合并成**一张平衡凭证**）：
+ *   1. 收集该日期下所有 `note LIKE '%期初%'` 且 `source='manual'` 的凭证的所有腿；
+ *   2. 若整组残差 ≠ 0，把残差补到 30100（残差进权益，会计上唯一合理的去处）；
+ *   3. 用 `tx_type='opening'`、`source='opening'` 重建一张汇总凭证（保留每条腿的科目/账户/方向/金额）；
+ *   4. 旧的 `edit_history` / `transaction_tags` 改挂到新凭证（不丢审计），再删旧凭证。
+ * 幂等：重建后的凭证是 `source='opening'`，不会再被本函数选中；组内本来就逐笔平衡的直接跳过。
+ */
+async function repairLegacyOpeningVouchers(db: IDatabase): Promise<number> {
+  if (!(await tableExists(db, 'transactions'))) return 0
+  if (!(await tableExists(db, 'journal_entries'))) return 0
+
+  const equityRow = await db.queryOne<Row>(
+    'SELECT id FROM accounting_subjects WHERE code = ?', ['30100']
+  )
+  const equityId = Number(firstValue(equityRow) ?? 0)
+
+  const groups = await db.query<Row>(
+    `SELECT tx_date AS d
+       FROM transactions
+      WHERE source = 'manual' AND note LIKE ?
+      GROUP BY tx_date ORDER BY tx_date`,
+    [OPENING_NOTE]
+  )
+
+  let repairedGroups = 0
+
+  for (const g of groups) {
+    const date = String(firstValue(g) ?? '')
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) continue
+
+    const txs = await db.query<Row>(
+      `SELECT id, amount FROM transactions
+        WHERE source = 'manual' AND note LIKE ? AND tx_date = ?
+        ORDER BY id`,
+      [OPENING_NOTE, date]
+    )
+    if (txs.length === 0) continue
+    const ids = txs.map(t => Number(firstValue(t) ?? 0)).filter(id => id > 0)
+    if (ids.length === 0) continue
+
+    const inList = ids.map(() => '?').join(',')
+
+    // 整组是否已经逐笔平衡？全平就不动（新代码/账户页路径写的就是平衡凭证）
+    const perTx = await db.query<Row>(
+      `SELECT transaction_id AS id,
+              COALESCE(SUM(CASE WHEN direction='debit' THEN amount ELSE 0 END),0) AS dr,
+              COALESCE(SUM(CASE WHEN direction='credit' THEN amount ELSE 0 END),0) AS cr
+         FROM journal_entries
+        WHERE transaction_id IN (${inList})
+        GROUP BY transaction_id`,
+      ids
+    )
+    const residualById = new Map<number, number>()
+    for (const r of perTx) {
+      residualById.set(
+        Number(firstValue(r) ?? 0),
+        round2(Number((r as any).dr ?? 0) - Number((r as any).cr ?? 0))
+      )
+    }
+    const anyUnbalanced = ids.some(id => Math.abs(residualById.get(id) ?? 0) >= 0.005)
+    if (!anyUnbalanced) continue
+
+    // 收集所有腿
+    const legs = await db.query<Row>(
+      `SELECT je.subject_id AS subject, je.account_id AS account,
+              je.l3_subject_id AS l3, je.direction AS dir, je.amount AS amt
+         FROM journal_entries je
+        WHERE je.transaction_id IN (${inList})
+        ORDER BY je.id`,
+      ids
+    )
+    if (legs.length === 0) continue
+
+    let totalDr = 0
+    let totalCr = 0
+    const rebuilt: Array<{ subject: number; account: number | null; l3: number | null; dir: string; amt: number }> = []
+    for (const l of legs) {
+      const amt = round2(Number((l as any).amt ?? 0))
+      if (!(amt > 0)) continue
+      const dir = String((l as any).dir) === 'credit' ? 'credit' : 'debit'
+      const subject = Number((l as any).subject ?? 0)
+      if (!(subject > 0)) continue
+      if (dir === 'debit') totalDr = round2(totalDr + amt)
+      else totalCr = round2(totalCr + amt)
+      rebuilt.push({
+        subject,
+        account: (l as any).account == null ? null : Number((l as any).account),
+        l3: (l as any).l3 == null ? null : Number((l as any).l3),
+        dir,
+        amt,
+      })
+    }
+
+    // 组残差 → 301（唯一的合理去处）
+    const residual = round2(totalDr - totalCr)
+    if (Math.abs(residual) >= 0.005 && equityId > 0) {
+      if (residual > 0) {
+        rebuilt.push({ subject: equityId, account: null, l3: null, dir: 'credit', amt: residual })
+        totalCr = round2(totalCr + residual)
+      } else {
+        rebuilt.push({ subject: equityId, account: null, l3: null, dir: 'debit', amt: -residual })
+        totalDr = round2(totalDr - residual)
+      }
+    }
+
+    // 重建一张汇总凭证
+    const amount = round2(Math.max(totalDr, totalCr))
+    const newTxId = await db.insert(
+      `INSERT INTO transactions (tx_type, tx_date, amount, subject_id, note, source)
+       VALUES ('opening', ?, ?, ?, '期初余额（迁移合并）', 'opening')`,
+      [date, amount, equityId > 0 ? equityId : rebuilt[0].subject]
+    )
+    for (const l of rebuilt) {
+      await db.insert(
+        `INSERT INTO journal_entries (transaction_id, account_id, subject_id, l3_subject_id, direction, amount, entry_date)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        [newTxId, l.account, l.subject, l.l3, l.dir, l.amt, date]
+      )
+    }
+
+    // 审计与标签改挂到新凭证，再删旧凭证（顺序：子表 → 主表，FK 一直开着）
+    for (const table of ['edit_history', 'transaction_tags']) {
+      if (!(await tableExists(db, table))) continue
+      await db.execute(
+        `UPDATE ${table} SET transaction_id = ? WHERE transaction_id IN (${inList})`,
+        [newTxId, ...ids]
+      )
+    }
+    await db.execute(`DELETE FROM journal_entries WHERE transaction_id IN (${inList})`, ids)
+    if (await tableExists(db, 'split_transactions')) {
+      await db.execute(`DELETE FROM split_transactions WHERE transaction_id IN (${inList})`, ids)
+    }
+    await db.execute(`DELETE FROM transactions WHERE id IN (${inList})`, ids)
+
+    await db.insert(
+      `INSERT INTO edit_history (transaction_id, change_reason, changes) VALUES (?, ?, ?)`,
+      [
+        newTxId,
+        'opening_balance_repaired',
+        JSON.stringify({
+          openingBalance: {
+            old: `${ids.length} 张单腿凭证（已合并）`,
+            new: `1 张平衡凭证：借 ${totalDr} / 贷 ${totalCr}，残差 ${residual} 记入 30100`,
+          },
+        }),
+      ]
+    )
+    repairedGroups++
+  }
+
+  return repairedGroups
+}
+
+/** 给历史系统凭证打上 `source`，让仓储层能拦住"当普通交易改/删" */
+async function tagSystemVouchers(db: IDatabase): Promise<void> {
+  if (!(await tableExists(db, 'transactions'))) return
+  const cols = await tableColumns(db, 'transactions')
+  if (!cols.includes('source')) return
+
+  await db.execute(
+    "UPDATE transactions SET source = 'opening' WHERE source = 'manual' AND note LIKE ?",
+    [OPENING_NOTE]
+  )
+  await db.execute(
+    "UPDATE transactions SET source = 'year_end_close' WHERE source = 'manual' AND note = '年末结账'"
+  )
+}
+
+/** v3 → v4 的全部改动。可重复执行。 */
+async function migrateV3ToV4(db: IDatabase): Promise<void> {
+  await addSourceColumn(db)
+  await repairLegacyOpeningVouchers(db)
+  await tagSystemVouchers(db)
+}
+
 /** v2 → v3 的全部结构改动。可重复执行。 */
 async function migrateV2ToV3(db: IDatabase): Promise<void> {
   await addLotTransactionId(db)
@@ -329,6 +532,7 @@ export async function runMigrations(db: IDatabase): Promise<void> {
       // 迁移链：v1 库会连续走两步，v2 库只走第二步；每一步自身都幂等
       if (current < 2) await migrateV1ToV2(db)
       if (current < 3) await migrateV2ToV3(db)
+      if (current < 4) await migrateV3ToV4(db)
     }
     // 新库：一次建成 v3 表结构；老库：补齐历史版本里可能缺失的表（IF NOT EXISTS，不动既有表）
     await db.execute(SCHEMA_BASE_SQL)

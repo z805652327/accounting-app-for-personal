@@ -10,12 +10,31 @@
 |---|---|
 | 仓库 | https://github.com/z805652327/accounting-app-for-personal （public） |
 | 包名 | `com.finbook.app` |
-| 版本 | 1.1.0（package.json / build.gradle 同源） |
+| 版本 | 1.1.0（`package.json` 是唯一真源） |
+| versionCode | `major*10000 + minor*100 + patch` → **1.1.0 = 10100**（由 `build/version.cjs` 计算，见 §2.5） |
 | 已有 Release | 无（0 个） |
-| Actions 产物 | 13 次构建全部成功，但 **artifact 90 天后自动删除**，2026-05-27 那批已于 2026-08 过期 |
-| 本机可用 APK | `release/FinBook-1.1.0-debug.apk`（6.04 MB，debug 签名，来自 CI 第 13 次构建 85d219e） |
+| Actions 产物 | 13 次构建全部成功；artifact **保留 30 天**（2026-05-27 那批已于 2026-08 过期） |
+| 本机可用 APK | `release/FinBook-1.1.0-debug.apk`（6.04 MB，debug 签名，来自 CI 第 13 次构建 85d219e）——**只能自测，禁止对外分发** |
 
-结论：**现在没有任何一个链接能给别人下载**。要么把本地这个 APK 发出去，要么先跑一次发布流程（下面第 1 条）。
+结论：**现在没有任何一个链接能给别人下载**。要么把本地这个 APK 发出去（**不行**：它是 debug 签名，见 §2 的不可逆问题），要么先跑一次发布流程（下面第 1 条）。
+
+### 发布前 checklist（每次发版逐条打勾）
+
+发布 = 打一个 `v*` tag。CI 会**硬阻断**下面任何一条不满足的情况：
+
+- [ ] **1. 正式 keystore 的 4 个 Secret 已配置**（`ANDROID_KEYSTORE_BASE64` / `_PASSWORD` / `ANDROID_KEY_ALIAS` / `ANDROID_KEY_PASSWORD`）。
+      没配 → tag 构建直接失败（不会退化成 debug 签名，理由见 §2）。
+- [ ] **2. `package.json.version` 已改成这次要发的版本**，且 **tag 与它逐字一致**（`v1.1.0` ↔ `1.1.0`）。
+      不一致 → CI 在构建前失败；否则 Release 资产名 `FinBook-<version>.apk` 与 tag 对不上，直链 404。
+- [ ] **3. 版本号每段 ≤ 99**（`versionCode` 依赖这一点保证单调）。不改 `versionCode` 公式。
+- [ ] **4. 本地 `npx tsc --noEmit` = 0 error、`npm test` 全绿**。
+      CI 会在 typecheck 之后、build 之前跑全量测试（`TZ=Asia/Shanghai`），失败即阻断；skip 预算 1 条（electron e2e）。
+- [ ] **5. 没有把 `android/` 的手工修改当成"已修好"**：`android/` 被 gitignore，CI 每次重新生成，
+      只有 CI 里的 `sed`/`patch` 会生效。要改 Android 配置请改 `.github/workflows/build-apk.yml`。
+      当前 CI 已强制：`allowBackup="false"`、`versionCode`/`versionName` 注入、release 签名块。
+- [ ] **6. 发完之后核对三件事**：Release 页上资产名是 `FinBook-<version>.apk`（**没有** `-debugkey` 后缀）、
+      `.sha256` 与文件一致、Release 说明里的 versionCode 正确。
+
 
 ---
 
@@ -23,9 +42,12 @@
 
 `.github/workflows/build-apk.yml` 已改成：
 
-- push 到 `master` / `main` → 构建 + 上传 artifact（90 天）
+- push 到 `master` / `main` → 构建 + 上传 artifact（**保留 30 天**）。这类包的**产物名带 `-debugkey` 后缀**（例如 `FinBook-1.1.0-debugkey.apk`），含义是"没配正式 keystore、用 debug 私钥签的自测包"，**禁止对外分发**。
 - **push 一个 `v*` tag → 构建 + 自动创建 Release 并把 `FinBook-<version>.apk` 挂上去**
-- 版本号从 `package.json` 自动读，自动写进 Gradle 的 `versionCode` / `versionName`
+- 版本号从 `package.json` 自动读；`versionName` 写进 Gradle，`versionCode` 由 `build/version.cjs` 按 `major*10000+minor*100+patch` 计算（单调递增，见 §2.5）
+- **tag 构建必须有正式 keystore**，缺 secret 直接失败（不再退化成 debug）
+- 构建前后各有一道门禁：`tsc --noEmit` + **全量 `npm test`**（`TZ=Asia/Shanghai`，失败即阻断）
+- 同一 ref 并发构建会互相取消（`concurrency`），不会抢同一个 artifact 名
 
 发一个版本：
 
@@ -82,7 +104,35 @@ keytool -genkeypair -v -keystore finbook-release.keystore -alias finbook `
 | `ANDROID_KEY_ALIAS` | `finbook` |
 | `ANDROID_KEY_PASSWORD` | keypass |
 
-有这 4 个 Secret，workflow 自动走 `assembleRelease` + 正式签名；没有就退回 debug 签名并打 warning。**keystore 文件本身不要提交到仓库**，丢了就再也无法给老用户做增量升级。
+有这 4 个 Secret，workflow 自动走 `assembleRelease` + 正式签名。
+
+**缺 Secret 时的行为（2026-11-30 起）**：
+- **tag 构建（正式发布）**：直接 `exit 1` 失败，错误信息里写明"换签名必须卸载重装、账本会丢"。**不会再退化成 debug 签名**——那等于给不可逆的首次分发开绿灯。
+- 分支 push / `workflow_dispatch`（自测）：允许用 debug 签名，但产物名会带 `-debugkey` 后缀（`FinBook-<version>-debugkey.apk`），artifact 名也带后缀，避免被误当正式版发出去。
+
+**keystore 文件本身不要提交到仓库**，丢了就再也无法给老用户做增量升级。
+
+### 2.5 versionCode 规则（别改回"拼数字"）
+
+`build/version.cjs` 把语义版本换算成 Android `versionCode`：
+
+```
+versionCode = major * 10000 + minor * 100 + patch
+1.0.0 → 10000   1.1.0 → 10100   1.9.0 → 10900
+1.10.0 → 11000  2.0.0 → 20000   10.0.0 → 100000
+```
+
+旧实现是 `version.split('.').join('')`（拼数字），一旦某段出现两位数就会**倒退**：
+`1.10.0 → 1100`、`2.0.0 → 200`，于是 2.0.0 会被 Android 判为降级安装（`INSTALL_FAILED_VERSION_DOWNGRADE`）→ 用户装不上更新，只能卸载（丢数据）。
+
+守卫：三段必须都是数字、每段 **≤ 99**，否则直接失败（不静默算出怪值）。本地可直接验：
+
+```powershell
+node build/version.cjs 1.1.0            # 1.1.0 → versionCode 10100
+node build/version.cjs code 2.0.0       # 20000
+node build/version.cjs check-tag v1.1.0 1.1.0   # tag 与 package.json 一致才 0
+```
+
 
 ---
 
@@ -131,7 +181,7 @@ Get-FileHash FinBook-1.1.0-debug.apk -Algorithm SHA256
 
 Capacitor 壳 + `dist/` 静态资源 + `sql.js`（WASM）。数据库文件落在 App 私有目录 `Directory.Data/accounting.db`，同时把整库 base64/JSON 备份一份到 localStorage。所以：
 
-- 卸载 App = 删账本（`allowBackup=true`，云备份/换机迁移有机会救回来）
+- 卸载 App = 删账本（CI 已把 `allowBackup` 改成 `false`：Google 云备份 / `adb backup` **不会**再带走账本 —— 换机只能靠 App 内导出，见下条）
 - 升级安装（同签名）= 数据保留
 - 换签名 = 必须卸载 = 数据没了
 

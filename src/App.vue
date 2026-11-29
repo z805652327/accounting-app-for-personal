@@ -73,6 +73,7 @@ import {
   refreshPinEnabledFlag,
   shouldRenderLedger,
   syncDbLockState,
+  flushPendingPinMigration,
   markDbBootstrapComplete,
 } from '@/stores/security'
 import type { AppGateStatus } from '@/stores/security'
@@ -176,6 +177,9 @@ async function bootstrap() {
     }
 
     status.value = 'ready'
+    // 解锁成功后再补做「PIN 哈希格式升级」（锁定期间守卫禁止写 app_pin_* ，
+    // 校验时只能推迟，否则升级后的老库会解不开锁）
+    void flushPendingPinMigration(db)
     await nextTick()
     hideSplash()
 
@@ -329,6 +333,7 @@ async function lockApp() {
   }
   status.value = 'ready'
   await syncDbLockState(dbRef, false)
+  if (dbRef) void flushPendingPinMigration(dbRef)
 }
 
 async function retryBoot() {

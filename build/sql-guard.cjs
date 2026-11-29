@@ -76,6 +76,53 @@ const READ_VERBS = new Set(['SELECT', 'VALUES', 'EXPLAIN', 'WITH'])
 
 const DEFAULT_DDL_WINDOW_MS = 60_000
 
+/**
+ * app_settings 写语句允许出现的键（白名单）。
+ * 账本里真实的写点只有这些：db_version（迁移）、setup_completed（初始化向导）、
+ * app_pin / app_pin_hash / app_pin_salt（应用锁，另走 PIN 分支：锁态拒绝 + 禁写明文）。
+ */
+const APP_SETTINGS_KNOWN_KEYS = new Set([
+  'db_version',
+  'setup_completed',
+  'app_pin',
+  'app_pin_hash',
+  'app_pin_salt',
+])
+
+/**
+ * 用于**动态构造键名**的语法构造。R5 指出：只匹配字面量 `app_pin_hash` 不够，以下都能
+ * 拼出 PIN 键而不出现那个字面量：
+ *   char(97,112,…)                        ← char()
+ *   'app_' || 'pin_hash'                  ← ||
+ *   x'6170705f70696e…'                    ← 十六进制字面量
+ *   substr(key,1,7) = 'app_pin'           ← substr()
+ *   key LIKE 'app_pin%' / GLOB            ← LIKE / GLOB
+ *   upper(…) / replace(…) / printf(…) / format(…) / hex(…) / quote(…) / cast(…)
+ * 合法的 app_settings 写语句都是「字面量键 或 绑定参数」，一个都不需要这些构造，
+ * 所以 app_settings 的写语句里出现它们就一律拒绝（白名单思路，不猜攻击者怎么写）。
+ */
+const KEY_EXPRESSION_RE = new RegExp(
+  [
+    /\bchar\s*\(/.source,
+    /\|\|/.source,
+    // 注意：不在这里匹配 `x'…'` 十六进制字面量 —— 它会把 `VALUES ('x')` 这种合法写法误判。
+    // 十六进制键由 ④ 的「键位置必须是字面量或 ?」兜住（`key = x'…'` → dynamic → 拒绝）。
+    /\bsubstr\s*\(/.source,
+    /\bsubstring\s*\(/.source,
+    /\breplace\s*\(/.source,
+    /\bprintf\s*\(/.source,
+    /\bformat\s*\(/.source,
+    /\bupper\s*\(/.source,
+    /\blower\s*\(/.source,
+    /\bhex\s*\(/.source,
+    /\bquote\s*\(/.source,
+    /\bcast\s*\(/.source,
+    /\bLIKE\b/.source,
+    /\bGLOB\b/.source,
+  ].join('|'),
+  'i',
+)
+
 class GuardError extends Error {
   constructor(code, message, detail) {
     // 消息里带 machine code：渲染端只能看到 message（IPC 会丢掉自定义属性），
@@ -203,23 +250,176 @@ function isDroppableTable(name) {
   return !!(m && KNOWN_TABLE_SET.has(m[1]))
 }
 
-function mainVerb(text) {
-  const m = /^\s*([A-Za-z]+)/.exec(text)
-  return m ? m[1].toUpperCase() : ''
+/**
+ * 词法扫描：返回每个标识符词元 + 它所在的括号深度。
+ *
+ * 为什么需要深度：R5 找到的真实绕过是
+ *   `WITH x AS (SELECT 1) UPDATE app_settings SET value='…' WHERE key='app_pin_hash'`
+ * —— 旧实现只看第一个词（`WITH`）就判成「读」，于是一路放行到 `db.run()`。
+ * 现在必须按**主语句**分类：CTE 体在括号里（depth ≥ 1），主语句的动词在 depth 0。
+ * 字符串/引号标识符/注释里的词一律不计（避免 `WHERE note = 'delete'` 被误判成写）。
+ */
+function scanWords(sql) {
+  const text = String(sql || '')
+  const words = []
+  let i = 0
+  let depth = 0
+  while (i < text.length) {
+    const ch = text[i]
+    const next = text[i + 1]
+    // 引号串 / 引号标识符 / 方括号标识符：整段跳过
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const q = ch
+      i += 1
+      while (i < text.length) {
+        if (text[i] === q && text[i + 1] === q) { i += 2; continue }
+        if (text[i] === q) { i += 1; break }
+        i += 1
+      }
+      continue
+    }
+    if (ch === '[') {
+      i += 1
+      while (i < text.length && text[i] !== ']') i += 1
+      i += 1
+      continue
+    }
+    // 注释
+    if (ch === '-' && next === '-') {
+      while (i < text.length && text[i] !== '\n') i += 1
+      continue
+    }
+    if (ch === '/' && next === '*') {
+      i += 2
+      while (i < text.length && !(text[i] === '*' && text[i + 1] === '/')) i += 1
+      i += 2
+      continue
+    }
+    if (ch === '(') { depth += 1; i += 1; continue }
+    if (ch === ')') { depth = Math.max(0, depth - 1); i += 1; continue }
+    if (/[A-Za-z_]/.test(ch)) {
+      const start = i
+      while (i < text.length && /[A-Za-z0-9_$]/.test(text[i])) i += 1
+      words.push({ word: text.slice(start, i), upper: text.slice(start, i).toUpperCase(), depth })
+      continue
+    }
+    i += 1
+  }
+  return words
 }
 
-/** DML 的目标表 */
+/** 主语句（depth 0）的动词候选 */
+const MAIN_VERBS = new Set(['SELECT', 'INSERT', 'REPLACE', 'UPDATE', 'DELETE', 'VALUES'])
+
+/**
+ * 主语句动词。`WITH [RECURSIVE] a AS (…), b AS (…) <主语句>` 时取第一个
+ * depth-0 的 DML/SELECT 动词（CTE 体都在括号里，不会出现在 depth 0）。
+ * 解析不出来（例如 `WITH` 后面没有可识别动词）就返回 'WITH'，由上层保守拒绝。
+ */
+function mainVerb(text) {
+  const top = scanWords(text).filter((w) => w.depth === 0).map((w) => w.upper)
+  if (top.length === 0) return ''
+  if (top[0] !== 'WITH') return top[0]
+  for (let i = 1; i < top.length; i += 1) {
+    if (MAIN_VERBS.has(top[i])) return top[i]
+  }
+  return 'WITH'
+}
+
+/** 语句里是否有**嵌套在括号内**的写操作（data-modifying CTE / 子查询里的 DML） */
+function hasNestedWrite(text) {
+  return scanWords(text).some((w) => w.depth > 0 && WRITE_VERBS.has(w.upper))
+}
+
+/** 锁态唯一允许的写：`app_settings` 里键**恰好**是 `app_pin_fail` 的记账（失败计数/清除） */
+function isPinFailBookkeeping(info, params) {
+  if (!info) return false
+  if (String(info.table || '').toLowerCase() !== 'app_settings') return false
+  const verb = String(info.verb || '').toUpperCase()
+  if (!WRITE_VERBS.has(verb)) return false
+  let keyInfo
+  try {
+    keyInfo = appSettingsKeyOperands(String(info.text || ''), verb, params)
+  } catch {
+    return false
+  }
+  if (!keyInfo || keyInfo.dynamic) return false
+  // `key <> 'app_pin_fail'` / `NOT IN (…)` 是**排除**语义：键集合里虽然出现 app_pin_fail，
+  // 实际删改的是"其它所有键"（含 app_pin_hash）。这类一律不给例外。
+  if (/\bkey\s*(<>|!=)/i.test(String(info.text || ''))) return false
+  if (/\bkey\s+NOT\s+IN\b/i.test(String(info.text || ''))) return false
+  const keys = (keyInfo.keys || []).map((k) => String(k).toLowerCase())
+  return keys.length === 1 && keys[0] === 'app_pin_fail'
+}
+
+/**
+ * 取出 app_settings 写语句里**键位置**上的操作数。
+ *
+ * 只认这几种形状（账本里真实存在的那 5 条语句全在覆盖范围内）：
+ *   · `INSERT … (key, value) VALUES ('k', …)` / `VALUES (?, ?)`     → 第一个操作数是键
+ *   · `… WHERE key = 'k'` / `key = ?` / `key <> 'k'`                 → 该操作数是键
+ *   · `… WHERE key IN ('a','b')` / `key IN (?, ?)`                   → 括号内全是键
+ * 返回 { keys: string[], dynamic: boolean }。
+ * `dynamic=true` 表示键位置不是字面量也不是 `?`（表达式/子查询），一律按混淆处理。
+ */
+function appSettingsKeyOperands(text, verb, params) {
+  const keys = []
+  let dynamic = false
+  const args = Array.isArray(params) ? params : []
+
+  // INSERT/REPLACE … (key, value) VALUES (第一项, …)
+  if (verb === 'INSERT' || verb === 'REPLACE') {
+    const values = /\bVALUES\s*\(\s*(?:'((?:[^']|'')*)'|\?|([^,)]+))/i.exec(text)
+    if (values) {
+      if (typeof values[1] === 'string') keys.push(values[1].replace(/''/g, "'").toLowerCase())
+      else if (values[0].includes('?')) keys.push(String(args[0] ?? '').toLowerCase())
+      else if (values[2] && values[2].trim()) dynamic = true
+    }
+  }
+
+  // WHERE key = / <> / IN (…)
+  const re = /\bkey\s*(=|<>|!=|IN)\s*/gi
+  let m
+  while ((m = re.exec(text)) !== null) {
+    const op = m[1].toUpperCase()
+    const rest = text.slice(m.index + m[0].length)
+    if (op === 'IN') {
+      const paren = /^\(([^)]*)\)/.exec(rest)
+      const body = paren ? paren[1] : ''
+      if (!paren) { dynamic = true; continue }
+      const lits = extractLiterals(body)
+      for (const lit of lits) keys.push(String(lit).replace(/''/g, "'").toLowerCase())
+      const placeholders = (body.match(/\?/g) ?? []).length
+      for (let i = 0; i < placeholders; i += 1) keys.push(String(args[i] ?? '').toLowerCase())
+      // 括号里还有除字面量/?/逗号/空白之外的东西 → 表达式
+      const residue = body
+        .replace(/'(?:[^']|'')*'/g, '')
+        .replace(/\?/g, '')
+        .replace(/[,\s]/g, '')
+      if (residue) dynamic = true
+    } else {
+      const lit = /^'((?:[^']|'')*)'/.exec(rest)
+      if (lit) keys.push(lit[1].replace(/''/g, "'").toLowerCase())
+      else if (/^\?/.test(rest)) keys.push(String(args[0] ?? '').toLowerCase())
+      else dynamic = true
+    }
+  }
+
+  return { keys: keys.filter((k) => k.length > 0), dynamic }
+}
+
+/** DML 的目标表（不锚定语句开头：`WITH … DELETE FROM x` 的主语句也要解析出来） */
 function targetTable(verb, text) {
   if (verb === 'INSERT' || verb === 'REPLACE') {
-    const m = /^\s*(?:INSERT|REPLACE)(?:\s+OR\s+\w+)?\s+INTO\s+([\w"'`[\].]+)/i.exec(text)
+    const m = /\b(?:INSERT|REPLACE)(?:\s+OR\s+\w+)?\s+INTO\s+([\w"'`[\].]+)/i.exec(text)
     return m ? normIdent(m[1]) : ''
   }
   if (verb === 'UPDATE') {
-    const m = /^\s*UPDATE(?:\s+OR\s+\w+)?\s+([\w"'`[\].]+)/i.exec(text)
+    const m = /\bUPDATE(?:\s+OR\s+\w+)?\s+([\w"'`[\].]+)/i.exec(text)
     return m ? normIdent(m[1]) : ''
   }
   if (verb === 'DELETE') {
-    const m = /^\s*DELETE\s+FROM\s+([\w"'`[\].]+)/i.exec(text)
+    const m = /\bDELETE\s+FROM\s+([\w"'`[\].]+)/i.exec(text)
     return m ? normIdent(m[1]) : ''
   }
   return ''
@@ -273,6 +473,13 @@ function classify(sql) {
   const text = normalize(statements[0])
   const verb = mainVerb(text)
   if (!verb) throw new GuardError('EMPTY_STATEMENT', '无法识别的 SQL')
+  if (verb === 'WITH') {
+    // CTE 前缀解析不出主语句动词 → 保守拒绝（R5：`WITH` 曾被当成「读」直接放行）
+    throw new GuardError(
+      'CTE_UNRESOLVED',
+      '无法从 `WITH …` 里解析出主语句（SELECT/INSERT/UPDATE/DELETE）；这种写法一律拒绝。',
+    )
+  }
 
   let kind = 'other'
   if (READ_VERBS.has(verb)) kind = 'read'
@@ -280,6 +487,10 @@ function classify(sql) {
   else if (verb === 'PRAGMA') kind = 'pragma'
   else if (TX_VERBS.has(verb)) kind = 'tx'
   else if (DDL_VERBS.has(verb)) kind = 'ddl'
+
+  // 括号里还藏着写操作（data-modifying CTE / 子查询里的 DML）→ 一律按写处理
+  const nestedWrite = kind === 'read' && hasNestedWrite(text)
+  if (nestedWrite) kind = 'write'
 
   if (kind === 'other') {
     throw new GuardError('UNSUPPORTED_STATEMENT', `不支持的语句类型：${verb || '(未知)'}`)
@@ -290,6 +501,8 @@ function classify(sql) {
     verb,
     text,
     statements: statements.length,
+    cte: /^\s*WITH\b/i.test(text),
+    nestedWrite,
     table: targetTable(verb, text),
     tables: kind === 'read' ? readTables(text) : [],
   }
@@ -420,6 +633,42 @@ function createGuard(options) {
         `${verb} app_settings 必须带 WHERE；整表清空会顺带删掉应用锁配置。`,
       )
     }
+
+    // ② 动态构造键名（char() / || / x'' / substr() / LIKE / upper() …）→ 一律拒绝
+    if (KEY_EXPRESSION_RE.test(info.text)) {
+      throw new GuardError(
+        'PIN_KEY_OBFUSCATED',
+        'app_settings 的写语句里不允许动态构造键名（char()/||/x\'\'/substr()/LIKE/upper() …）；' +
+          'PIN 键只能用字面量或绑定参数，否则等价于绕过应用锁。',
+      )
+    }
+
+    // ③ INSERT … SELECT：key 可以由任意表达式/别的表喂进来
+    if ((verb === 'INSERT' || verb === 'REPLACE') && /\bSELECT\b/i.test(info.text)) {
+      throw new GuardError(
+        'APP_SETTINGS_EXPR',
+        'app_settings 只接受 `INSERT … (key, value) VALUES (…, …)`；`INSERT … SELECT` 能任意喂 key，禁止。',
+      )
+    }
+
+    // ④ 键必须落在已知白名单里。只看**键位置**（`key = …` / `key IN (…)` / `(key, value) VALUES (…)`），
+    //    不能把 value 字面量也当键（否则 setPin 的哈希值、setup 的 '1' 都会被误伤）。
+    const keyInfo = appSettingsKeyOperands(info.text, verb, params)
+    if (keyInfo.dynamic) {
+      throw new GuardError(
+        'PIN_KEY_OBFUSCATED',
+        'app_settings 的键必须是字面量或绑定参数，不能是表达式（substr/hex/… 拼出来的键等价于绕过应用锁）。',
+      )
+    }
+    const unknown = keyInfo.keys.filter((k) => !APP_SETTINGS_KNOWN_KEYS.has(k) && !PIN_KEY_RE.test(k))
+    if (unknown.length > 0) {
+      throw new GuardError(
+        'APP_SETTINGS_KEY',
+        `app_settings 写语句只允许已知键（${[...APP_SETTINGS_KNOWN_KEYS].join(' / ')}），收到：${unknown.join(', ')}`,
+      )
+    }
+
+    // ⑤ PIN 分支
     const pin = touchesPinKey(info.text, params)
     if (!pin.hit) return
     if (state.locked) {
@@ -485,6 +734,12 @@ function createGuard(options) {
       throw new GuardError('CHANNEL_MISMATCH', `${info.verb} 是写语句，不能走只读的 db-query 通道。`)
     }
     if (state.locked) {
+      // 锁态唯一的写例外：应用锁自身的失败计数字（app_pin_fail）。
+      // 校验 PIN 必须能记录/清除失败次数，否则第一次输错就抛 LOCKED_WRITE，
+      // 正确密码也跟着失败 —— 升级后用户会被永久锁在门外（实测踩到）。
+      // 只放行这**一个**键：它不含任何账本数据，篡改它最多影响暴力破解节流；
+      // app_pin_hash / app_pin_salt / app_pin_kdf 仍然禁写（放行等于让人绕过应用锁）。
+      if (isPinFailBookkeeping(info, params)) return info
       throw new GuardError('LOCKED_WRITE', '应用锁处于锁定状态，禁止任何写操作。')
     }
     checkAppSettingsWrite(info.verb, info, params)

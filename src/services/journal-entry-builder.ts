@@ -80,6 +80,32 @@ const DEPRECIATION_SUBJECT_BY_ASSET_CODE: Record<string, string> = {
 export const BALANCE_TOLERANCE = 0.005
 
 /**
+ * 单笔金额上界 —— 与导入侧 `import-pipeline.ts` 的 `MAX_AMOUNT = 1e12` 同口径。
+ * 超过它的"数字"没有任何会计意义，只会在报表里毁掉 SUM 的可读性。
+ */
+export const MAX_AMOUNT = 1e12
+
+/**
+ * 金额硬校验：必须是**有限的 number**（不接受数字字符串）、不为负、不超过 1e12。
+ *
+ * R2 审查：`journal_entries.amount` 曾能写进 `Infinity`（SUM 变 Infinity、报表全毁），
+ * `NaN` 只是碰巧被 NOT NULL 拦下。这里在 `process()/update()` 的必经入口统一拦。
+ */
+function assertFiniteAmount(label: string, value: unknown): number {
+  if (typeof value !== 'number') {
+    throw new Error(`${label}必须是数字（收到 ${typeof value}：${String(value)}）`)
+  }
+  if (!Number.isFinite(value)) {
+    throw new Error(`${label}必须是有限数字（收到 ${String(value)}）`)
+  }
+  if (value < 0) throw new Error(`${label}不能为负（收到 ${value}）`)
+  if (value > MAX_AMOUNT) {
+    throw new Error(`${label}超出允许范围（单笔 ≤ ${MAX_AMOUNT.toExponential(0)}，收到 ${value}）`)
+  }
+  return value
+}
+
+/**
  * 日期唯一收口：无论调用方给 `YYYY`、`YYYY-MM`、`YYYYMMDD` 还是 `YYYY-MM-DD`，
  * 一律返回 10 字符 `YYYY-MM-DD`（BUGS.md §0.7 / §3.7）。
  */
@@ -777,7 +803,27 @@ export class JournalEntryBuilder {
   private async normalize(raw: JournalInput, old?: Transaction | null): Promise<JournalInput> {
     const input: JournalInput = { ...raw }
     input.txDate = assertFullDate(fullDate(raw.txDate))
-    input.amount = round2(raw.amount)
+    // R2 发现的 `Infinity` 入账：`round2` 会把非有限数收成 0，看起来"被拦住了"，
+    // 但 1e13 这种有限巨值照样能进库；`SUM()` 一旦遇到 Infinity 就永久污染报表。
+    // 所以在收口之前先做**有限数 + 量级 + 符号**的硬校验（与导入侧 checkAmount 同阈值）。
+    input.amount = round2(assertFiniteAmount('金额', raw.amount))
+    for (const [label, value] of [
+      ['税前工资', raw.grossAmount],
+      ['税费', raw.taxAmount],
+      ['社保', raw.socialAmount],
+      ['利息', raw.interestAmount],
+      ['本金', raw.principalAmount],
+      ['押金', raw.depositAmount],
+      ['待摊金额', raw.prepaidAmount],
+      ['处置收款', raw.disposalProceeds],
+      ['市值', raw.marketValue],
+      ['数量', raw.quantity],
+      ['单价', raw.unitPrice],
+      ['原始成本', raw.originalCost],
+    ] as [string, unknown][]) {
+      if (value === undefined || value === null) continue
+      assertFiniteAmount(label, value)
+    }
     input.accountId = raw.accountId ?? null
     input.l3SubjectId = raw.l3SubjectId ?? null
     input.toAccountId = raw.toAccountId ?? null
@@ -785,10 +831,10 @@ export class JournalEntryBuilder {
     input.note = raw.note ?? null
 
     if (raw.splits) {
-      input.splits = raw.splits.map(s => ({
+      input.splits = raw.splits.map((s, i) => ({
         subjectId: Number(s.subjectId) || 0,
         l3SubjectId: s.l3SubjectId ?? null,
-        amount: round2(s.amount),
+        amount: round2(assertFiniteAmount(`分拆第 ${i + 1} 项金额`, s.amount)),
         note: s.note,
       }))
     }

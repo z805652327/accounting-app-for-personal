@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { TestDatabase } from './setup'
 import type { IDatabase } from '@/database'
 import type { PendingItem } from '@/types'
@@ -67,8 +67,9 @@ class CountingDatabase implements IDatabase {
   }
 }
 
-function monthStartMonthsAgo(n: number): string {
-  const d = new Date()
+const round2 = (n: number) => Math.round(n * 100) / 100
+
+function monthStartMonthsAgo(n: number): string {  const d = new Date()
   d.setDate(1)
   d.setMonth(d.getMonth() - n)
   return localDateString(d)
@@ -129,12 +130,16 @@ describe('WJ-1 待办批量确认：一个事务、一次落盘', () => {
     inner = new TestDatabase()
     await inner.init()
     db = new CountingDatabase(inner)
+    // 固定"今天"= 2026-11-28：种子按"N 个月前的月初"推期次，不钉时钟就会在月末变红
+    // （实测 11-30 当天 11-30 那一期不再是"未来"，待办从 20 条变 40 条 —— 见 WJ-3）。
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date(2026, 10, 28))
     const seeded = await seedTenant(db)
     svc = seeded.svc
     items = seeded.items
   })
 
-  afterEach(async () => { await inner.close() })
+  afterEach(async () => { vi.useRealTimers(); await inner.close() })
 
   it('20 条待办 executeBatch 后：落盘 ≤ 2，executed = 20', async () => {
     expect(items.length).toBe(CONFIG_COUNT)
@@ -260,8 +265,11 @@ describe('WJ-2 generateAll 也是一个事务', () => {
     inner = new TestDatabase()
     await inner.init()
     db = new CountingDatabase(inner)
+    // 同 WJ-1：固定时钟，避免月末多一期导致期望条数飘移
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date(2026, 10, 28))
   })
-  afterEach(async () => { await inner.close() })
+  afterEach(async () => { vi.useRealTimers(); await inner.close() })
 
   it('生成 20 条待办：落盘 ≤ 2（原先每条 INSERT 落一次盘）', async () => {
     const { svc } = await seedTenant(db)
@@ -304,3 +312,71 @@ describe('WJ-2 generateAll 也是一个事务', () => {
     expect(after.length, 'DELETE 必须随事务回滚，不能把已有待办清空').toBe(CONFIG_COUNT)
   })
 })
+
+/**
+ * WJ-3：把"月末会多出一期"这件事锁成**正确行为**。
+ *
+ * 现象（2026-11-30 实测）：同一份配置（起始 2026-09-01）在 11-28 只出 1 期（09-30/10-31），
+ * 到 11-30 当天，`11-30` 这一期不再是"未来"，于是变成 2 期。这**不是重复计提**：
+ * 两期 `due_date` 不同（10-31 / 11-30）、每期金额各 100、合计 200 = 2 期 × 100。
+ * 旧版这份测试把它当固定 20 条，所以在月末自己变红（"日期腐烂"）。
+ */
+describe('WJ-3 月末/到期日边界：期次由 due_date 决定，不是"今天"决定', () => {
+  let inner: TestDatabase
+  let db: CountingDatabase
+
+  beforeEach(async () => {
+    inner = new TestDatabase()
+    await inner.init()
+    db = new CountingDatabase(inner)
+  })
+  afterEach(async () => { vi.useRealTimers(); await inner.close() })
+
+  it('同一起始日：11-28 出 20 条，11-30 出 40 条，但两期 due_date 不同、金额各自守恒', async () => {
+    // 11-28
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date(2026, 10, 28))
+    const day28 = await seedTenant(db)
+    const items28 = day28.items
+    console.log('[WJ-3] today=2026-11-28 → 待办 =', items28.length,
+      '| due_date =', JSON.stringify([...new Set(items28.map(i => i.dueDate))]))
+
+    // 11-30（同一批配置，只把时钟推后 2 天）
+    vi.setSystemTime(new Date(2026, 10, 30))
+    const items30 = await day28.svc.generateAll()
+    const byRef = new Map<number, PendingItem[]>()
+    for (const i of items30) {
+      const list = byRef.get(i.referenceId) ?? []
+      list.push(i)
+      byRef.set(i.referenceId, list)
+    }
+    const ref1 = [...byRef.keys()].sort((a, b) => a - b)[0]
+    const periods = (byRef.get(ref1) ?? []).sort((a, b) => a.dueDate.localeCompare(b.dueDate))
+    console.log('[WJ-3] today=2026-11-30 → 待办 =', items30.length,
+      '| ref=' + ref1, '的期次 =', JSON.stringify(periods.map(p => `${p.dueDate}:${p.amount}`)))
+
+    expect(items28.length).toBe(20)                       // 11-28：每条配置 1 期
+    expect(items30.length).toBe(40)                       // 11-30：每条配置 2 期
+    expect(periods.map(p => p.dueDate)).toEqual(['2026-10-31', '2026-11-30'])
+    expect(new Set(periods.map(p => p.dueDate)).size, '两期 due_date 必须不同').toBe(2)
+    // 每期 100（1200/12），两期合计 200 = 2 期 × 100，没有"同一期记两遍"
+    expect(periods.map(p => p.amount)).toEqual([100, 100])
+    expect(round2(periods.reduce((s, p) => s + p.amount, 0))).toBe(200)
+
+    // 全部执行：每笔交易的 tx_date 精确等于对应 due_date
+    const res = await day28.svc.executeBatch(items30)
+    expect(res.failed).toEqual([])
+    expect(res.executed).toBe(40)
+    const txs = await db.query<{ txDate: string }>(
+      `SELECT tx_date as txDate FROM transactions WHERE note LIKE '折旧%' ORDER BY tx_date`)
+    const dates = [...new Set(txs.map(t => t.txDate))]
+    console.log('[WJ-3] 执行后交易日期集合 =', JSON.stringify(dates))
+    expect(dates).toEqual(['2026-10-31', '2026-11-30'])
+    // 每个日期各 20 笔；金额合计 = 20 × 100 × 2 = 4000（20 份配置 × 2 期 × 100）
+    const total = await db.queryOne<{ s: number }>('SELECT SUM(amount) as s FROM transactions')
+    console.log('[WJ-3] 折旧交易总额 =', total!.s)
+    expect(round2(Number(total!.s))).toBe(4000)
+  })
+})
+
+
