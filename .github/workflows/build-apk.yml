@@ -65,26 +65,17 @@ jobs:
           # 测试里有用例按"今天"算期次（月末当天会多一期）；固定时区避免 UTC 跨零点抖动。
           TZ: Asia/Shanghai
         run: |
-          set -euo pipefail
-          npm test 2>&1 | tee vitest.log
-          SKIPPED=$(node -e "
-            const fs = require('fs')
-            const text = fs.readFileSync('vitest.log', 'utf8')
-            const lines = [...text.matchAll(/^\s*Tests\s+(.*)/gm)]
-            if (!lines.length) { console.log('NA'); process.exit(0) }
-            const summary = lines[lines.length - 1][1]
-            const m = /\|\s*(\d+)\s+skipped/.exec(summary)
-            console.log(m ? m[1] : '0')
-          ")
-          if [ "$SKIPPED" = "NA" ]; then
-            echo "::error::没解析到 vitest 的 Tests 汇总行，无法核对 skip 预算"
+          # 判定真源是 vitest 的 JSON 报告（build/check-test-report.mjs），不是人读的汇总行：
+          # CI 里 CI=true 会让 vitest 打开着色，`      Tests  1302 passed` 那行被 ANSI 分隔，
+          # 旧的正则 `^\s*Tests` 匹配不到 → 门禁恒红（2026-11-30 起 3 次构建全挂在这）。
+          set -uo pipefail
+          TEST_STATUS=0
+          npm run test:ci 2>&1 | tee vitest.log || TEST_STATUS=$?
+          node build/check-test-report.mjs vitest-report.json 1 || exit 1
+          if [ "$TEST_STATUS" -ne 0 ]; then
+            echo "::error::vitest 退出码 $TEST_STATUS"
             exit 1
           fi
-          if [ "$SKIPPED" -gt 1 ]; then
-            echo "::error::skip 数量 $SKIPPED 超过预算 1（基线是 WG2-db-concurrency 的 electron e2e 那 1 条）"
-            exit 1
-          fi
-          echo "OK: 测试通过，skipped=$SKIPPED（预算 1）"
 
       - name: Build web assets
         run: npx vite build

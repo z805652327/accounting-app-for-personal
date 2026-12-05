@@ -7,3 +7,6 @@ ios/
 release/
 # 测试跑出来的快照产物（WK2 的辅助分析页改造前后对比等）
 tmp-*/
+# CI 测试门禁的机器可读报告（npm run test:ci 产出）
+vitest-report.json
+vitest.log

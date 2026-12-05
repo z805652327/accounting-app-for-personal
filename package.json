@@ -5,6 +5,7 @@
   "main": "build/electron-main.cjs",
   "scripts": {
     "test": "vitest run",
+    "test:ci": "vitest run --reporter=default --reporter=json --outputFile.json=vitest-report.json",
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit"
   },

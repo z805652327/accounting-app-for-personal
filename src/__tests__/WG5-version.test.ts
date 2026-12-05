@@ -148,11 +148,14 @@ describe('workflow 静态断言（防止 CI 被改回旧实现）', () => {
 
   it('测试门禁 + 时区 + skip 预算', () => {
     const text = workflow()
-    expect(text).toMatch(/npm test/)
+    expect(text).toMatch(/npm run test:ci/)
     expect(text).toMatch(/TZ:\s*Asia\/Shanghai/)
-    expect(text).toMatch(/skipped/)
+    // skip 预算必须由机器可读报告判定，不能回头去 grep 人读的汇总行
+    // （CI 里 CI=true 会给那行加 ANSI，旧正则永远匹配不到 → 门禁恒红，见 build/check-test-report.mjs）
+    expect(text).toMatch(/check-test-report\.mjs/)
+    expect(text).not.toMatch(/没解析到 vitest 的 Tests 汇总行/)
     // 必须在 build 之前
-    expect(text.indexOf('npm test')).toBeLessThan(text.indexOf('npx vite build'))
+    expect(text.indexOf('npm run test:ci')).toBeLessThan(text.indexOf('npx vite build'))
   })
 
   it('allowBackup 必须被改成 false 并断言成功', () => {
