@@ -13,28 +13,38 @@
 | 版本 | 1.1.0（`package.json` 是唯一真源） |
 | versionCode | `major*10000 + minor*100 + patch` → **1.1.0 = 10100**（由 `build/version.cjs` 计算，见 §2.5） |
 | 账本 schema | **v6**（`edit_history.before_json/after_json` + 分录级审计；v2 软删 → v3 批次归属 → v4 来源标记 → v5 作废期次） |
-| 测试 | `npx vitest run` = **91 files / 1310 passed / 1 skipped**（skip 是 WG2 的 electron e2e，需 `FINBOOK_ELECTRON_E2E=1`） |
+| 测试 | `npx vitest run` = **92 files / 1317 passed / 1 skipped**（skip 是 WG2 的 electron e2e，需 `FINBOOK_ELECTRON_E2E=1`） |
 | 入口体积 | `npx vite build` 入口 JS **约 253 kB**（gzip 约 88 kB），Element Plus 已按需引入 |
 | 已有 Release | **0 个**（从来没发过） |
 | 签名密钥 | **已生成**（本机 `D:\临时项目\dsh test\finbook-release\`，仓库外），4 个 GitHub Secret **还没配** |
-| Actions 现状 | 2026-11-30 ~ 12-05 的 3 次构建全挂在「Test gate」（**测试其实全绿**，是门禁解析 ANSI 日志的 bug，`622fc16` 已修）；更早的 2026-11-29 16:03 及以前是绿的 |
-| 本机可用 APK | `release/FinBook-1.1.0-debug.apk`（6.04 MB，debug 签名，来自 2026-05 的 CI 构建 85d219e）——**比当前代码旧 6 个月，只能自测，禁止对外分发** |
+| Actions 现状 | **已恢复绿色**（`ff39842`，2026-12-05 19:35）：此前 11-30 ~ 12-05 的 4 次构建全挂在「Test gate」，根因是门禁去 grep 带 ANSI 的 vitest 汇总行 + 测试跑在构建之前导致 11 条产物断言被静默 skip，两个都修了。当前分支构建出的包带 `-debugkey` 后缀（正常，缺 Secret） |
+| 本机可用 APK | `release/FinBook-1.1.0-debug.apk`（6.04 MB，debug 签名，来自 2026-05 的 CI 构建 85d219e）——**比当前代码旧 7 个月，只能自测，禁止对外分发** |
 | 桌面端 | 生产构建（Electron 42 + 真 `finbook://app/` 协议 + 主进程 SQL 守卫）已跑通全流程，见 §0.2 |
 
 结论：**现在没有任何一个链接能给别人下载**。要么把本地那个 APK 发出去（**不行**：它是 debug 签名且已过期，见 §2 的不可逆问题），要么先配 Secret 再打 tag（下面第 1 条）。
 
 ### 0.2 桌面端已验证到什么程度（2026-12-05）
 
-用 `--remote-debugging-port` 的原生 CDP 驱动真实 Electron 生产构建（不是浏览器 mock）：
+用 `--remote-debugging-port` 的原生 CDP 驱动真实 Electron 生产构建（不是浏览器 mock），
+从「全新安装」开始按用户路径点完三段，共 148 个检查点全部通过：
 
 - 全新安装 → 建档向导 → 期初一张平衡凭证 → 首页数字与资产负债表对得上
 - 14 种交易类型逐条入账，分录模板逐条比对（借贷科目/方向/金额/l3 归集）
-- 编辑 / 软删 / 恢复 / 永久删 → 报表实时认账；`edit_history` 留 `create`/`user_edit`/`delete`/`restore` 且带分录前后摘要（只追加）
+- 编辑 / 软删 / 恢复 → 报表实时认账；`edit_history` 留 `create`/`user_edit`/`delete`/`restore`
+  且带分录前后摘要（只追加）
 - 系统凭证（期初/年结/折旧/摊销/定期/转账/*_void）在详情页只读并给出来源提示
-- 折旧：新增配置 → 修改/终止/作废某期 → 作废写反向凭证且该期永久跳过
-- 12 张报表逐个打开，资产负债表恒等式与现金流分类核对
+- 购置固定资产 → 待处理事项 → 计提（借 50701 / 贷 15103，金额 = 原值÷期数）→ 年末结账
+  （累计损益 + 302 = 0，301 吸收）
+- 12 张报表逐个打开，资产负债表恒等式打勾，且「资产合计」与外部 SQL 对得上
+- 应用锁：重启直接锁屏、锁定态主进程拒绝读业务表、错 5 次进入 30 秒阶梯、正确密码解锁
 - 杀进程重启：数据不丢、无 `.tmp` 残留、外部 `sql.js` 验盘借贷平衡
 - 控制台 0 error、外部网络请求 0 条（CSP 只放 `'self'`）
+
+两个「不是 bug 但要知道」的口径：
+
+- **折旧按月计提，到期日落在月末最后一天**（`addMonths` 取目标月末）。月中买入的资产，
+  本月不会出现在「待处理事项」里，要到期次到期日（月末）才出现 —— 不是漏算。
+- **折旧管理页只列在用的配置**：资产处置后那份配置（`is_active=2`）会从列表里消失。
 
 ### 发布前 checklist（每次发版逐条打勾）
 
