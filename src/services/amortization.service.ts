@@ -6,9 +6,40 @@ import { todayStr, monthsBetween, addMonths, localDateString } from '@/utils/for
 const AMORT_COLS = `id, transaction_id as transactionId, l3_subject_id as l3SubjectId,
   total_amount as totalAmount, periods, amount_per_period as amountPerPeriod,
   remaining_periods as remainingPeriods, start_date as startDate,
-  is_active as isActive, created_at as createdAt`
+  is_active as isActive, voided_periods as voidedPeriods, created_at as createdAt`
 
 const round2 = (n: number) => Math.round((n || 0) * 100) / 100
+
+/** 带 voided_periods 的计划行（`AmortizationSchedule` 类型在 types/ 里还没这一列，这里本地扩展） */
+export type AmortizationScheduleRow = AmortizationSchedule & { voidedPeriods?: string | null }
+
+/** 「作废本期」列表的一项（设置页用） */
+export interface AmortizationPeriodState {
+  period: number
+  dueDate: string
+  key: string
+  amount: number
+  status: 'voided' | 'posted' | 'pending' | 'future' | 'unposted'
+  transactionId: number | null
+}
+
+/** 与折旧侧同一口径：`'["2026-11"]'` ⇄ `['2026-11']`；坏数据当空数组 */
+export function parseVoidedPeriods(raw: string | null | undefined): string[] {
+  const text = String(raw ?? '').trim()
+  if (!text) return []
+  try {
+    const arr = JSON.parse(text)
+    if (!Array.isArray(arr)) return []
+    return arr.map(v => String(v).trim()).filter(v => /^\d{4}-\d{2}$/.test(v))
+  } catch {
+    return []
+  }
+}
+
+export function serializeVoidedPeriods(list: string[]): string {
+  const uniq = Array.from(new Set(list.filter(v => /^\d{4}-\d{2}$/.test(v)))).sort()
+  return uniq.length > 0 ? JSON.stringify(uniq) : ''
+}
 
 /**
  * 待摊费用摊销。
@@ -153,11 +184,19 @@ export class AmortizationService {
       const elapsed = monthsBetween(start, today)
       if (elapsed <= doneCount) continue
 
+      // v5：按「期次」而不是「已摊计数」判断，作废/跳期之后也不会把已摊的那一期重新生成出来
+      const voided = new Set(parseVoidedPeriods((s as AmortizationScheduleRow).voidedPeriods))
+      const posted = await this.postedPeriods(s)
+      const fromRow = Math.max(0, periods - Number(s.remainingPeriods ?? 0))
       const label = await this.getScheduleLabel(s)
-      for (let i = doneCount; i < elapsed && i < periods; i++) {
-        const dueDate = addMonths(start, i + 1)
+
+      for (let period = 1; period <= periods && period <= elapsed; period++) {
+        const dueDate = addMonths(start, period)
         if (dueDate > today) break      // P2-1: 未来期次不生成
-        const amount = this.periodAmount(s, i + 1)
+        if (voided.has(dueDate.slice(0, 7))) continue   // v5: 已作废期间永久跳过
+        if (posted.has(period) || period <= fromRow) continue
+
+        const amount = this.periodAmount(s, period)
         if (!(amount > 0)) break        // 已摊满
         items.push({
           id: 0,
@@ -172,6 +211,29 @@ export class AmortizationService {
       }
     }
     return items
+  }
+
+  /** 账本里已经落过账的期次号（14100 贷方分录的日期 → 期次） */
+  private async postedPeriods(schedule: AmortizationSchedule): Promise<Set<number>> {
+    const out = new Set<number>()
+    if (!schedule.l3SubjectId) return out
+    const start = localDateString(schedule.startDate)
+    if (!start) return out
+    const rows = await this.db.query<{ entryDate: string }>(
+      `SELECT DISTINCT je.entry_date as entryDate
+         FROM journal_entries je
+         JOIN transactions t ON t.id = je.transaction_id AND t.is_deleted = 0
+         JOIN accounting_subjects s ON s.id = je.subject_id
+        WHERE je.l3_subject_id = ? AND je.direction = 'credit'
+          AND s.code LIKE '141%' AND je.entry_date >= ?
+          AND COALESCE(t.source, 'manual') <> 'amortization_void'`,
+      [schedule.l3SubjectId, start]
+    )
+    for (const r of rows) {
+      const period = monthsBetween(start, localDateString(r.entryDate))
+      if (period >= 1) out.add(period)
+    }
+    return out
   }
 
   /**
@@ -198,8 +260,18 @@ export class AmortizationService {
     const l3AccountId = schedule.l3SubjectId ?? null
     const account = l3AccountId ? await this.getAccount(l3AccountId) : null
 
-    // 审查 C/P1：金额由计划推导（末期 = 应摊总额 − 已摊累计），不信任待办里的旧金额
-    let amount = this.periodAmount(schedule, doneCount + 1)
+    const periodKey = entryDate.slice(0, 7)
+    if (parseVoidedPeriods((schedule as AmortizationScheduleRow).voidedPeriods).includes(periodKey)) {
+      throw new Error(`该期（${periodKey}）已作废，不能再摊销`)
+    }
+    const startForPeriod = localDateString(schedule.startDate)
+    const periodNo = startForPeriod ? monthsBetween(startForPeriod, entryDate) : 0
+
+    // 审查 C/P1：金额由计划推导（末期 = 应摊总额 − 已摊累计），不信任待办里的旧金额。
+    // v5：期次优先由到期日反推（作废/跳期后 doneCount+1 不再等于真实期次）。
+    let amount = periodNo >= 1 && periodNo <= periods
+      ? this.periodAmount(schedule, periodNo)
+      : this.periodAmount(schedule, doneCount + 1)
     const remainingBalance = await this.prepaidBalance(l3AccountId)
     if (remainingBalance !== null && amount > remainingBalance) {
       amount = round2(Math.max(remainingBalance, 0))
@@ -212,8 +284,8 @@ export class AmortizationService {
 
     await this.withTransaction(async () => {
       const txId = await this.db.insert(
-        `INSERT INTO transactions (tx_type, tx_date, amount, subject_id, l3_subject_id, account_id, note)
-         VALUES ('expense', ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO transactions (tx_type, tx_date, amount, subject_id, l3_subject_id, account_id, note, source)
+         VALUES ('expense', ?, ?, ?, ?, ?, ?, 'amortization')`,
         [entryDate, amount, expenseSubjectId, l3AccountId,
          account ? l3AccountId : null, item.description || '待摊费用摊销']
       )
@@ -241,6 +313,160 @@ export class AmortizationService {
         [remaining, remaining, schedule.id]
       )
     })
+  }
+
+  // ── v5「作废本期」 ─────────────────────────────────────────
+
+  /** 列出该计划每一期的状态（供设置页的「作废本期」列表使用） */
+  async listPeriods(scheduleId: number, now: string = todayStr()): Promise<AmortizationPeriodState[]> {
+    const schedule = await this.db.queryOne<AmortizationSchedule>(
+      `SELECT ${AMORT_COLS} FROM amortization_schedules WHERE id = ?`, [scheduleId]
+    )
+    if (!schedule) throw new Error('摊销计划不存在')
+    const today = localDateString(now)
+    const start = localDateString(schedule.startDate)
+    const periods = Math.max(1, schedule.periods)
+    const voided = new Set(parseVoidedPeriods((schedule as AmortizationScheduleRow).voidedPeriods))
+    const posted = await this.postedPeriods(schedule)
+    const postedTx = new Map<number, number>()
+    if (schedule.l3SubjectId) {
+      const rows = await this.db.query<{ entryDate: string; txId: number }>(
+        `SELECT je.entry_date as entryDate, t.id as txId
+           FROM journal_entries je
+           JOIN transactions t ON t.id = je.transaction_id AND t.is_deleted = 0
+           JOIN accounting_subjects s ON s.id = je.subject_id
+          WHERE je.l3_subject_id = ? AND je.direction = 'credit'
+            AND s.code LIKE '141%' AND je.entry_date >= ?
+            AND COALESCE(t.source, 'manual') <> 'amortization_void'`,
+        [schedule.l3SubjectId, start]
+      )
+      for (const r of rows) {
+        const p = monthsBetween(start, localDateString(r.entryDate))
+        if (p >= 1) postedTx.set(p, Number(r.txId))
+      }
+    }
+    const pendingRows = await this.db.query<{ dueDate: string }>(
+      `SELECT due_date as dueDate FROM pending_items
+        WHERE item_type = 'amortization' AND reference_id = ? AND is_done = 0`,
+      [schedule.id]
+    )
+    const pending = new Set(pendingRows.map(r => localDateString(r.dueDate)))
+
+    const out: AmortizationPeriodState[] = []
+    for (let period = 1; period <= periods; period++) {
+      const dueDate = addMonths(start, period)
+      const key = dueDate.slice(0, 7)
+      let status: AmortizationPeriodState['status']
+      if (voided.has(key)) status = 'voided'
+      else if (posted.has(period)) status = 'posted'
+      else if (pending.has(dueDate)) status = 'pending'
+      else if (dueDate > today) status = 'future'
+      else status = 'unposted'
+      out.push({
+        period, dueDate, key,
+        amount: this.periodAmount(schedule, period),
+        status,
+        transactionId: postedTx.get(period) ?? null,
+      })
+    }
+    return out
+  }
+
+  /**
+   * 作废某一期（`YYYY-MM`）：冲回该期摊销 + 该期永久跳过。
+   * 与折旧侧完全同构：反向凭证 `source='amortization_void'`、方向对调、日期沿用该期到期日；
+   * 同一期第二次作废抛「已作废」且不写任何东西。
+   */
+  async voidPeriod(
+    scheduleId: number,
+    periodKey: string,
+  ): Promise<{ reversedEntries: number; amount: number }> {
+    if (!/^\d{4}-\d{2}$/.test(periodKey)) throw new Error(`期间格式应为 YYYY-MM：${periodKey}`)
+    const schedule = await this.db.queryOne<AmortizationSchedule>(
+      `SELECT ${AMORT_COLS} FROM amortization_schedules WHERE id = ?`, [scheduleId]
+    )
+    if (!schedule) throw new Error('摊销计划不存在')
+
+    const start = localDateString(schedule.startDate)
+    const periods = Math.max(1, schedule.periods)
+    const period = monthsBetween(start, `${periodKey}-01`)
+    if (!(period >= 1 && period <= periods)) {
+      throw new Error(`期间 ${periodKey} 不在该摊销计划范围内（共 ${periods} 期）`)
+    }
+    // 期次 ↔ 期间键必须对得上（'2026-13' 会被 monthsBetween 归一化成第 12 期）
+    const dueDate = addMonths(start, period)
+    if (dueDate.slice(0, 7) !== periodKey) {
+      throw new Error(`期间 ${periodKey} 不在该摊销计划范围内（共 ${periods} 期）`)
+    }
+
+    const voided = parseVoidedPeriods((schedule as AmortizationScheduleRow).voidedPeriods)
+    if (voided.includes(periodKey)) {
+      throw new Error(`该期（${periodKey}）已作废，不能重复作废`)
+    }
+
+    const l3 = schedule.l3SubjectId ?? null
+    const label = await this.getScheduleLabel(schedule)
+    let reversedEntries = 0
+    let amount = 0
+
+    await this.withTransaction(async () => {
+      if (l3) {
+        const voucher = await this.db.queryOne<{
+          id: number; txType: string; amount: number; subjectId: number; accountId: number | null
+        }>(
+          `SELECT t.id as id, t.tx_type as txType, t.amount as amount,
+                  t.subject_id as subjectId, t.account_id as accountId
+             FROM transactions t
+             JOIN journal_entries je ON je.transaction_id = t.id
+             JOIN accounting_subjects s ON s.id = je.subject_id
+            WHERE t.is_deleted = 0 AND je.entry_date = ? AND je.l3_subject_id = ?
+              AND je.direction = 'credit' AND s.code LIKE '141%'
+              AND COALESCE(t.source, 'manual') <> 'amortization_void'
+            ORDER BY t.id DESC LIMIT 1`,
+          [dueDate, l3]
+        )
+        if (voucher) {
+          const legs = await this.db.query<{
+            subjectId: number; l3SubjectId: number | null; direction: string; amount: number
+          }>(
+            `SELECT subject_id as subjectId, l3_subject_id as l3SubjectId,
+                    direction as direction, amount as amount
+               FROM journal_entries WHERE transaction_id = ? ORDER BY id`,
+            [voucher.id]
+          )
+          const reverseTxId = await this.db.insert(
+            `INSERT INTO transactions (tx_type, tx_date, amount, subject_id, l3_subject_id, account_id, note, source)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 'amortization_void')`,
+            [voucher.txType, dueDate, round2(voucher.amount), voucher.subjectId,
+             l3, voucher.accountId, `摊销作废：${label} ${periodKey}`]
+          )
+          for (const leg of legs) {
+            if (!(leg.amount > 0)) continue
+            await this.db.insert(
+              `INSERT INTO journal_entries (transaction_id, account_id, subject_id, l3_subject_id, direction, amount, entry_date)
+               VALUES (?, NULL, ?, ?, ?, ?, ?)`,
+              [reverseTxId, leg.subjectId, leg.l3SubjectId,
+               leg.direction === 'debit' ? 'credit' : 'debit', round2(leg.amount), dueDate]
+            )
+            reversedEntries++
+          }
+          amount = round2(voucher.amount)
+        }
+      }
+
+      await this.db.execute(
+        `UPDATE pending_items SET is_done = -1
+          WHERE item_type = 'amortization' AND reference_id = ? AND due_date = ? AND is_done = 0`,
+        [schedule.id, dueDate]
+      )
+
+      await this.db.execute(
+        'UPDATE amortization_schedules SET voided_periods = ? WHERE id = ?',
+        [serializeVoidedPeriods([...voided, periodKey]), schedule.id]
+      )
+    })
+
+    return { reversedEntries, amount }
   }
 
   // ── 内部工具 ────────────────────────────────────────────────

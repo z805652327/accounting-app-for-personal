@@ -229,6 +229,11 @@ export class JournalEntryBuilder {
       if (normalized.splits && normalized.splits.length > 0) {
         await new SplitTransactionService(this.db).saveSplits(txId, normalized.splits)
       }
+      // v6 审计：新建即留一条 create（before=NULL / after=分录摘要），出事了能回溯原始分录
+      await this.txRepo.recordEditHistory(txId, 'create', {}, {
+        before: null,
+        after: await this.txRepo.buildEntrySnapshot(txId),
+      })
       return txId
     })
 
@@ -270,6 +275,9 @@ export class JournalEntryBuilder {
       // JE-07: 先清掉这条交易上一次产生的 lot / 折旧配置 / 摊提计划
       warnings.push(...(await this.clearSideEffects(txId, current)))
 
+      // v6 审计：删旧分录**之前**抓一份 before 摘要（否则永远拿不到"改之前长什么样"）
+      const beforeSnapshot = await this.txRepo.buildEntrySnapshot(txId)
+
       await this.db.execute('DELETE FROM journal_entries WHERE transaction_id = ?', [txId])
       await this.persistEntries(txId, entries, normalized.txDate)
 
@@ -302,7 +310,11 @@ export class JournalEntryBuilder {
       if ((old.note ?? '') !== (normalized.note ?? '')) changes.note = { old: old.note, new: normalized.note }
       if (old.txType !== normalized.txType) changes.txType = { old: old.txType, new: normalized.txType }
       if (Object.keys(changes).length > 0) {
-        await this.txRepo.recordEditHistory(txId, changeReason, changes)
+        // v6 审计：字段 diff（老形态，保持兼容）+ 分录摘要前后对照
+        await this.txRepo.recordEditHistory(txId, changeReason, changes, {
+          before: beforeSnapshot,
+          after: await this.txRepo.buildEntrySnapshot(txId),
+        })
       }
 
       // 副作用无法自动归属 → 批次成本可能不准，必须留审计痕迹（不能只打日志）

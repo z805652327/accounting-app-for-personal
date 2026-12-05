@@ -10,10 +10,30 @@
         <span>残值: ¥{{ cfg.residualValue.toFixed(2) }}</span>
         <span>期限: {{ cfg.usefulMonths }}月</span>
         <span>开始: {{ cfg.startDate }}</span>
+        <span v-if="accumulated[cfg.id] !== undefined">累计: ¥{{ accumulated[cfg.id].toFixed(2) }}</span>
+        <span v-if="voidedCount(cfg) > 0">已作废 {{ voidedCount(cfg) }} 期</span>
       </div>
     </div>
     <div v-if="list.length === 0" class="empty">暂无折旧配置</div>
     <el-button type="primary" class="fab" @click="showAdd">+ 新增折旧</el-button>
+
+    <!-- v5：作废某期——列出每一期状态，二次确认后冲回该期费用并永久跳过 -->
+    <el-dialog v-model="showPeriodsPopup" title="作废某一期" width="460px" :close-on-click-modal="false">
+      <div style="font-size:12px;color:#9E9790;margin-bottom:10px">
+        作废 = 冲回该期费用 + 该期永久跳过。需要重提请改折旧参数后重新生成。
+      </div>
+      <div v-if="periods.length === 0" class="empty">暂无可作废的期次</div>
+      <div v-for="p in periods" :key="p.key" class="period-row">
+        <span class="period-key">{{ p.key }}</span>
+        <span class="period-status">{{ periodStatusLabel(p.status) }}</span>
+        <span class="period-amount">¥{{ p.amount.toFixed(2) }}</span>
+        <el-button
+          size="small"
+          :disabled="p.status === 'voided' || p.status === 'future'"
+          @click="doVoidPeriod(p)"
+        >{{ p.status === 'voided' ? '已作废' : '作废本期' }}</el-button>
+      </div>
+    </el-dialog>
 
     <el-dialog v-model="showAddPopup" title="新增折旧配置" width="420px" :close-on-click-modal="false">
       <el-form label-width="80px" size="default">
@@ -72,6 +92,11 @@ import type { DepreciationConfig } from '@/types'
 const accountStore = useAccountStore()
 const subjectStore = useSubjectStore()
 const list = ref<DepreciationConfig[]>([])
+/** 每个配置的累计折旧（v5：作废后要立刻看到回落） */
+const accumulated = ref<Record<number, number>>({})
+const showPeriodsPopup = ref(false)
+const periods = ref<Awaited<ReturnType<DepreciationService['listPeriods']>>>([])
+const periodCfgId = ref(0)
 const showAddPopup = ref(false)
 const showEditPopup = ref(false)
 const editing = ref(false)
@@ -84,14 +109,67 @@ async function load() {
     const db = await getDatabase()
     const svc = new DepreciationService(db)
     list.value = await svc.findAll()
-    console.log('Depreciation configs loaded:', list.value.length)
+    const acc: Record<number, number> = {}
+    for (const cfg of list.value) {
+      acc[cfg.id] = await svc.getAccumulatedDepreciation(cfg.accountId)
+    }
+    accumulated.value = acc
   } catch (e) {
     console.error('Depreciation load error:', e)
   }
 }
 
+/** 已作废期数（配置里的 voided_periods 是 JSON 数组串） */
+function voidedCount(cfg: DepreciationConfig): number {
+  const raw = String((cfg as unknown as { voidedPeriods?: string }).voidedPeriods ?? '').trim()
+  if (!raw) return 0
+  try {
+    const arr = JSON.parse(raw)
+    return Array.isArray(arr) ? arr.length : 0
+  } catch { return 0 }
+}
+
+function periodStatusLabel(status: string): string {
+  if (status === 'voided') return '已作废'
+  if (status === 'posted') return '已计提'
+  if (status === 'pending') return '待办未处理'
+  if (status === 'future') return '未到期'
+  return '未计提'
+}
+
+async function openPeriods(cfg: DepreciationConfig) {
+  const db = await getDatabase()
+  const svc = new DepreciationService(db)
+  periodCfgId.value = cfg.id
+  try {
+    periods.value = await svc.listPeriods(cfg.id)
+    showPeriodsPopup.value = true
+  } catch (e: any) {
+    uni.showToast({ title: e?.message || '读取期次失败', icon: 'none' })
+  }
+}
+
+async function doVoidPeriod(p: { key: string; amount: number; status: string }) {
+  const res = await uni.showModal({
+    title: '确认作废',
+    content: `作废 ${p.key} 这一期：会冲回该期费用 ¥${p.amount.toFixed(2)}，且该期不再生成。`
+      + `如需重提，请修改折旧参数后重新生成。确认作废？`,
+  })
+  if (!res.confirm) return
+  try {
+    const db = await getDatabase()
+    const svc = new DepreciationService(db)
+    await svc.voidPeriod(periodCfgId.value, p.key)
+    periods.value = await svc.listPeriods(periodCfgId.value)
+    await load()
+    uni.showToast({ title: '已作废', icon: 'success' })
+  } catch (e: any) {
+    uni.showToast({ title: e?.message || '作废失败', icon: 'none', duration: 3000 })
+  }
+}
+
 async function showActions(cfg: DepreciationConfig) {
-  const actions = ['修改', '终止']
+  const actions = ['修改', '终止', '作废某期']
   if (!cfg.isActive) return
   uni.showActionSheet({ itemList: actions, success: async (res) => {
     if (res.tapIndex === 0) {
@@ -111,6 +189,8 @@ async function showActions(cfg: DepreciationConfig) {
           uni.showToast({ title: '已终止' })
         }
       }})
+    } else if (res.tapIndex === 2) {
+      await openPeriods(cfg)
     }
   }})
 }
@@ -210,6 +290,10 @@ onShow(() => { accountStore.load(); subjectStore.load(); load() })
 .card-title { font-size: 15px; font-weight: bold; }
 .card-badge { font-size: 11px; color: #9E9790; background: #E8E4DC; padding: 1px 8px; border-radius: 10px; }
 .card-body { display: flex; flex-wrap: wrap; gap: 8px; font-size: 12px; color: #6B6560; }
+.period-row { display: flex; align-items: center; gap: 10px; padding: 6px 0; border-bottom: 1px solid #EDE8E0; font-size: 13px; }
+.period-key { width: 76px; color: #1C1915; }
+.period-status { flex: 1; color: #9E9790; font-size: 12px; }
+.period-amount { width: 90px; text-align: right; color: #6B6560; }
 .empty { text-align: center; color: #9E9790; padding: 30px; font-size: 14px; }
 .fab { position: fixed; bottom: 70px; left: 15px; right: 15px; width: auto; }
 .popup-form { padding: 15px; width: 300px; }
@@ -217,3 +301,4 @@ onShow(() => { accountStore.load(); subjectStore.load(); load() })
 .pf-hint { font-size: 11px; color: #9E9790; display: block; margin-bottom: 8px; }
 .popup-form :deep(.u-input) { margin-bottom: 8px; }
 </style>
+

@@ -180,19 +180,19 @@ describe('WP-A 迁移 v1 → v2', () => {
   beforeEach(async () => { db = await buildV1Fixture() })
   afterEach(async () => { await db.close() })
 
-  it('v1 库能被识别为 v1 并一路升到 v4', async () => {
+  it('v1 库能被识别为 v1 并一路升到 v6', async () => {
     expect(await detectVersion(db)).toBe(1)
     await runMigrations(db)
-    expect(await detectVersion(db)).toBe(4)
-    expect(DB_VERSION).toBe(4)
+    expect(await detectVersion(db)).toBe(DB_VERSION)
+    expect(DB_VERSION).toBe(6)
 
     // 版本号双写：app_settings 与 PRAGMA user_version
     const row = await db.queryOne<{ value: string }>(
       "SELECT value FROM app_settings WHERE key = 'db_version'"
     )
-    expect(row!.value).toBe('4')
+    expect(row!.value).toBe(String(DB_VERSION))
     const uv = db.raw('PRAGMA user_version')[0]
-    expect(Number(Object.values(uv)[0])).toBe(4)
+    expect(Number(Object.values(uv)[0])).toBe(DB_VERSION)
   })
 
   it('transactions.deleted_at 加上了，且老行一个不少、数值不变（DB-01）', async () => {
@@ -364,7 +364,7 @@ describe('WP-A 迁移 v1 → v2', () => {
     await runMigrations(db)
     await runMigrations(db)
 
-    expect(await detectVersion(db)).toBe(4)
+    expect(await detectVersion(db)).toBe(DB_VERSION)
     expect(db.raw('SELECT id, code, name, parent_id FROM accounting_subjects ORDER BY id'))
       .toEqual(snapshot1.subjects)
     expect(db.raw(`SELECT ${TX_COLS}, deleted_at FROM transactions ORDER BY id`)).toEqual(snapshot1.tx)
@@ -384,7 +384,7 @@ describe('WP-A 迁移 v1 → v2', () => {
 
       await runMigrations(legacy)
 
-      expect(await detectVersion(legacy)).toBe(4)
+      expect(await detectVersion(legacy)).toBe(DB_VERSION)
       expect(legacy.cols('transactions')).toContain('deleted_at')
       const txCnt = (await legacy.queryOne<{ cnt: number }>(
         'SELECT COUNT(*) AS cnt FROM transactions'
@@ -441,7 +441,7 @@ describe('WP-A 迁移 v2 → v3 → v4', () => {
   beforeEach(async () => { db = await buildV2Fixture() })
   afterEach(async () => { await db.close() })
 
-  it('v2 库一路升到 v4：加列、原有行 transaction_id 为 NULL、数据不变', async () => {
+  it('v2 库一路升到 v6：加列、原有行 transaction_id 为 NULL、数据不变', async () => {
     expect(await detectVersion(db)).toBe(2)
     expect(db.cols('investment_lots')).not.toContain('transaction_id')
 
@@ -452,8 +452,8 @@ describe('WP-A 迁移 v2 → v3 → v4', () => {
 
     await runMigrations(db)
 
-    expect(await detectVersion(db)).toBe(4)
-    expect(DB_VERSION).toBe(4)
+    expect(await detectVersion(db)).toBe(DB_VERSION)
+    expect(DB_VERSION).toBe(6)
 
     const cols = db.cols('investment_lots')
     expect(cols).toContain('transaction_id')
@@ -525,7 +525,7 @@ describe('WP-A 迁移 v2 → v3 → v4', () => {
     await runMigrations(db)
     await runMigrations(db)
 
-    expect(await detectVersion(db)).toBe(4)
+    expect(await detectVersion(db)).toBe(DB_VERSION)
     expect(db.raw('SELECT * FROM investment_lots ORDER BY id')).toEqual(snap1.lots)
     expect(db.raw('SELECT * FROM transactions ORDER BY id')).toEqual(snap1.tx)
     expect(db.raw('SELECT id, code, name FROM accounting_subjects ORDER BY id')).toEqual(snap1.subjects)
@@ -535,11 +535,11 @@ describe('WP-A 迁移 v2 → v3 → v4', () => {
     expect(db.cols('investment_lots').filter(c => c === 'transaction_id')).toHaveLength(1)
   })
 
-  it('v1 库一口气升到 v4，各步结构改动都到位', async () => {
+  it('v1 库一口气升到 v6，各步结构改动都到位', async () => {
     const v1 = await buildV1Fixture()
     try {
       await runMigrations(v1)
-      expect(await detectVersion(v1)).toBe(4)
+      expect(await detectVersion(v1)).toBe(DB_VERSION)
       // v2 的改动还在
       expect(v1.cols('transactions')).toContain('deleted_at')
       expect(v1.tableSql('recurring_rules')).toMatch(/'daily'/)
@@ -559,11 +559,11 @@ describe('WP-A 新库（版本 0）', () => {
   beforeEach(async () => { db = new MemDb(); await db.init() })
   afterEach(async () => { await db.close() })
 
-  it('空库直接建成 v4 + seed 一次', async () => {
+  it('空库直接建成 v6 + seed 一次', async () => {
     expect(await detectVersion(db)).toBe(0)
     await runMigrations(db)
 
-    expect(await detectVersion(db)).toBe(4)
+    expect(await detectVersion(db)).toBe(DB_VERSION)
     expect(db.cols('transactions')).toContain('deleted_at')
     const subjects = await db.queryOne<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM accounting_subjects')
     expect(subjects!.cnt).toBe(PRESET_SUBJECTS.length)
@@ -575,7 +575,7 @@ describe('WP-A 新库（版本 0）', () => {
     for (const idx of V2_INDEX_NAMES) expect(names).toContain(idx)
   })
 
-  it('已是 v4 时不重跑 SCHEMA_SQL / seed（DB-07）', async () => {
+  it('已是 v6 时不重跑 SCHEMA_SQL / seed（DB-07）', async () => {
     await runMigrations(db)
     // 用户删了一个预置科目：如果 runMigrations 无条件重跑 seed，它就会"复活"
     await db.execute("DELETE FROM accounting_subjects WHERE code = '59901'")
@@ -655,7 +655,7 @@ describe('WP-A H5 端到端：含脏行的真实 v1 快照能升级（审查 B P
       // 迁移动绝不能依赖 "FK 关着" 这个前提，否则 v1 老库永远升不上去。
       await runMigrations(db)
 
-      expect(await detectVersion(db)).toBe(4)
+      expect(await detectVersion(db)).toBe(DB_VERSION)
 
       const valid = await db.query<Record<string, unknown>>(
         'SELECT transaction_id FROM amortization_schedules ORDER BY id'
@@ -702,11 +702,11 @@ describe('WP-A H5 端到端：第二次启动不重跑 schema/seed（DB-07 + 持
     localStorage.removeItem('accounting_db_' + name)
   })
 
-  it('v4 快照落盘后再启动：版本仍是 4，被删的预置科目不会复活', async () => {
+  it('v6 快照落盘后再启动：版本仍是 6，被删的预置科目不会复活', async () => {
     const db1 = new H5Database(name)
     await db1.init()
     await runMigrations(db1)
-    expect(await detectVersion(db1)).toBe(4)
+    expect(await detectVersion(db1)).toBe(DB_VERSION)
 
     // 用户删掉一个预置科目（如果第二次启动重跑 seed，它就会复活）
     await db1.execute("DELETE FROM accounting_subjects WHERE code = '59901'")
@@ -719,7 +719,7 @@ describe('WP-A H5 端到端：第二次启动不重跑 schema/seed（DB-07 + 持
     await db2.init()
     await runMigrations(db2)
 
-    expect(await detectVersion(db2)).toBe(4)
+    expect(await detectVersion(db2)).toBe(DB_VERSION)
     const cnt2 = (await db2.queryOne<{ cnt: number }>(
       'SELECT COUNT(*) AS cnt FROM accounting_subjects'
     ))!.cnt
@@ -740,3 +740,5 @@ describe('WP-A H5 端到端：第二次启动不重跑 schema/seed（DB-07 + 持
     await db2.close()
   })
 })
+
+

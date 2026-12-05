@@ -222,8 +222,8 @@ export class RecurringService {
 
     await this.withTransaction(async () => {
       const txId = await this.db.insert(
-        `INSERT INTO transactions (tx_type, tx_date, amount, subject_id, l3_subject_id, account_id, to_account_id, note)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO transactions (tx_type, tx_date, amount, subject_id, l3_subject_id, account_id, to_account_id, note, source)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'recurring')`,
         [rule.txType, entryDate, amount, rule.subjectId,
          rule.l3SubjectId ?? null, rule.accountId ?? null, rule.toAccountId ?? null,
          rule.note || `定期记账：${rule.name}`]

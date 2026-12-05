@@ -1,4 +1,4 @@
-// Schema v4 —— 单一事实源（契约见 docs/BUGS.md §1）
+// Schema v5 —— 单一事实源（契约见 docs/BUGS.md §1）
 //
 // 版本历史
 //   v1：首版。transactions 无 deleted_at；recurring_rules.frequency 只允许 3 值；
@@ -6,12 +6,15 @@
 //   v2：DB-01..DB-05 修复后的结构（deleted_at / 频率 5 值 / amort FK→accounts / 6 索引）。
 //   v3：investment_lots 增加 transaction_id（批次归属交易，可空、无外键）+ idx_lots_tx。
 //   v4：transactions 增加 source（凭证来源，默认 'manual'）——系统凭证禁止被当普通交易编辑/删除。
+//   v5：depreciation_configs / amortization_schedules 增加 voided_periods（已作废期间，JSON 数组串）
+//       ——「作废某期」需要记住"该期永久跳过"，否则重建排期时又会把它生成出来。
 //
 // 文件结构
-//   SCHEMA_BASE_SQL         —— 表结构（v4 现行版）+ v1 索引。新库一次建成；老库升级时用来补齐缺失的表。
+//   SCHEMA_BASE_SQL         —— 表结构（v5 现行版）+ v1 索引。新库一次建成；老库升级时用来补齐缺失的表。
 //   SCHEMA_V2_SQL           —— v2 增量：6 个新索引（DB-05）。全部 IF NOT EXISTS。
 //   SCHEMA_V3_SQL           —— v3 增量：idx_lots_tx（investment_lots 按 transaction_id 反查）。
-//   SCHEMA_SQL              —— base + v2 + v3，兼容既有导入点（__tests__/setup.ts、H5 测试）。永远是完整 v4。
+//   SCHEMA_SQL              —— base + v2 + v3，兼容既有导入点（__tests__/setup.ts、H5 测试）。永远是完整 v5。
+//   SCHEMA_V4_SNAPSHOT_SQL  —— 冻结的 v4 快照（仅迁移测试，验证 v4 → v5）。
 //   SCHEMA_V3_SNAPSHOT_SQL  —— 冻结的 v3 快照（仅迁移测试，验证 v3 → v4）。
 //   SCHEMA_V1_SQL           —— 冻结的 v1 快照（仅迁移测试）。
 //   SCHEMA_V2_SNAPSHOT_SQL  —— 冻结的 v2 快照（仅迁移测试，验证 v2 → v3）。
@@ -201,6 +204,33 @@ const T_DEPRECIATION_CONFIGS = `CREATE TABLE IF NOT EXISTS depreciation_configs 
   FOREIGN KEY (depreciation_subject_id) REFERENCES accounting_subjects(id)
 );`
 
+/**
+ * depreciation_configs（v5）
+ *
+ * v5 新增 `voided_periods`：已作废的期间列表（JSON 数组，元素 `'YYYY-MM'`，默认空串）。
+ * 「作废某期」= 冲回该期费用 + 该期永久跳过；没有这一列就没法记住"跳过"，重建
+ * `buildSchedule` 时会把作废过的期次又生成出来。
+ *
+ * 用 TEXT 存 JSON 数组而不是新建关联表：作废是低频操作、列表很短，
+ * 一张 side table 会让迁移与级联删除都变复杂，收益不成正比。
+ */
+const T_DEPRECIATION_CONFIGS_V5 = `CREATE TABLE IF NOT EXISTS depreciation_configs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  account_id INTEGER NOT NULL UNIQUE,
+  asset_name TEXT NOT NULL,
+  original_value REAL NOT NULL,
+  residual_value REAL NOT NULL,
+  useful_months INTEGER NOT NULL,
+  method TEXT NOT NULL DEFAULT 'straight_line',
+  depreciation_subject_id INTEGER NOT NULL,
+  start_date TEXT NOT NULL,
+  is_active INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+  voided_periods TEXT NOT NULL DEFAULT '',
+  FOREIGN KEY (account_id) REFERENCES accounts(id),
+  FOREIGN KEY (depreciation_subject_id) REFERENCES accounting_subjects(id)
+);`
+
 const T_INVESTMENT_VALUATIONS = `CREATE TABLE IF NOT EXISTS investment_valuations (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   l3_subject_id INTEGER NOT NULL,
@@ -284,6 +314,7 @@ const T_SAVED_REPORTS = `CREATE TABLE IF NOT EXISTS saved_reports (
   is_pinned INTEGER NOT NULL DEFAULT 0
 );`
 
+/** 冻结的 v5 版 edit_history（v1..v5 快照共用）：transaction_id NOT NULL、无 before/after */
 const T_EDIT_HISTORY = `CREATE TABLE IF NOT EXISTS edit_history (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   transaction_id INTEGER NOT NULL,
@@ -291,6 +322,30 @@ const T_EDIT_HISTORY = `CREATE TABLE IF NOT EXISTS edit_history (
   changes TEXT NOT NULL,
   created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
   FOREIGN KEY (transaction_id) REFERENCES transactions(id)
+);`
+
+/**
+ * v6 版 edit_history：分录级审计（REVIEW/R7）。
+ *
+ * 三处改动，都是为了「出事了能举证」：
+ * 1. `before_json` / `after_json` —— 变更前后的**分录摘要串**（`code:方向:金额|…`，见
+ *    `TransactionRepository.buildEntrySnapshot`）。老数据保持 NULL，不造假。
+ * 2. `transaction_id` 改成**可空** —— 彻底删除交易时审计行必须留下来（append-only），
+ *    靠 `ON DELETE SET NULL` 自动把外键置空，而不是把审计行一起删掉。
+ * 3. 仍然保留 `changes` 字段：老的字段级 diff（`{amount:{old,new}}`）不破坏现有消费者。
+ *
+ * 注：重建这一步是必须的 —— 若保留 `transaction_id NOT NULL` + 无 `ON DELETE`，
+ * 删交易前就必须 `DELETE FROM edit_history`，与"只追加"直接冲突（见 migrations.ts 注释）。
+ */
+const T_EDIT_HISTORY_V6 = `CREATE TABLE IF NOT EXISTS edit_history (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  transaction_id INTEGER,
+  change_reason TEXT NOT NULL,
+  changes TEXT NOT NULL,
+  before_json TEXT,
+  after_json TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+  FOREIGN KEY (transaction_id) REFERENCES transactions(id) ON DELETE SET NULL
 );`
 
 const T_PENDING_ITEMS = `CREATE TABLE IF NOT EXISTS pending_items (
@@ -342,7 +397,7 @@ const T_TRANSACTION_TAGS = `CREATE TABLE IF NOT EXISTS transaction_tags (
  *     `start_date` 语义统一为 YYYY-MM-DD（TEXT，无格式约束）。
  *     l3_subject_id 放宽为可空（JE-06：预付款计划允许没有归集账户，但不能炸外键）。
  */
-export function amortizationSchedulesDdl(table = 'amortization_schedules'): string {
+export function amortizationSchedulesDdl(table = 'amortization_schedules', withVoided = false): string {
   return `CREATE TABLE IF NOT EXISTS ${table} (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   transaction_id INTEGER NOT NULL,
@@ -352,7 +407,8 @@ export function amortizationSchedulesDdl(table = 'amortization_schedules'): stri
   amount_per_period REAL NOT NULL,
   remaining_periods INTEGER NOT NULL,
   start_date TEXT NOT NULL,
-  is_active INTEGER NOT NULL DEFAULT 1,
+  is_active INTEGER NOT NULL DEFAULT 1,${withVoided ? `
+  voided_periods TEXT NOT NULL DEFAULT '',` : ''}
   created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
   FOREIGN KEY (transaction_id) REFERENCES transactions(id),
   FOREIGN KEY (l3_subject_id) REFERENCES accounts(id)
@@ -453,23 +509,23 @@ function ddl(...parts: string[]): string {
   return parts.filter(Boolean).join('\n\n') + '\n'
 }
 
-/** 某个版本的完整表清单（v2 / v3 差 investment_lots；v4 再加 transactions.source） */
-function tableList(version: 2 | 3 | 4): string[] {
+/** 某个版本的完整表清单（v2/v3 差 investment_lots；v4 再加 transactions.source；v5 再加 voided_periods） */
+function tableList(version: 2 | 3 | 4 | 5 | 6): string[] {
   return [
     T_APP_SETTINGS,
     T_ACCOUNTING_SUBJECTS,
     T_ACCOUNTS,
     version >= 4 ? T_TRANSACTIONS_V4 : T_TRANSACTIONS_V2,
     T_JOURNAL_ENTRIES,
-    amortizationSchedulesDdl(),
-    T_DEPRECIATION_CONFIGS,
+    amortizationSchedulesDdl('amortization_schedules', version >= 5),
+    version >= 5 ? T_DEPRECIATION_CONFIGS_V5 : T_DEPRECIATION_CONFIGS,
     T_INVESTMENT_VALUATIONS,
     version >= 3 ? investmentLotsDdl() : T_INVESTMENT_LOTS_V2,
     T_BUDGET_OVERALL,
     T_BUDGET_THRESHOLDS,
     T_USER_INDICATORS,
     T_SAVED_REPORTS,
-    T_EDIT_HISTORY,
+    version >= 6 ? T_EDIT_HISTORY_V6 : T_EDIT_HISTORY,
     T_PENDING_ITEMS,
     T_TAGS,
     recurringRulesDdl(),
@@ -502,13 +558,13 @@ const SHARED_TABLES_V1 = [
 ]
 
 /**
- * v4 基线结构（表 + v1 索引），全部 IF NOT EXISTS。
- * 新库：一次建成完整 v4。
+ * v5 基线结构（表 + v1 索引），全部 IF NOT EXISTS。
+ * 新库：一次建成完整 v5。
  * 老库升级：只补齐缺失的表，既有表原样不动（结构改动由 migrations.ts 的 ALTER / 重建负责）。
  */
-export const SCHEMA_BASE_SQL = ddl(...tableList(4), INDEXES_V1)
+export const SCHEMA_BASE_SQL = ddl(...tableList(6), INDEXES_V1)
 
-/** 完整 v4 结构 —— 兼容既有导入点：__tests__/setup.ts、stores.test.ts、vue-components.test.ts */
+/** 完整 v5 结构 —— 兼容既有导入点：__tests__/setup.ts、stores.test.ts、vue-components.test.ts */
 export const SCHEMA_SQL = ddl(SCHEMA_BASE_SQL, SCHEMA_V2_SQL, SCHEMA_V3_SQL)
 
 /**
@@ -531,6 +587,28 @@ export const SCHEMA_V2_SNAPSHOT_SQL = ddl(
 /** 冻结的 v3 快照：验证 `v3 → v4`（只差 `transactions.source`） */
 export const SCHEMA_V3_SNAPSHOT_SQL = ddl(
   ...tableList(3),
+  INDEXES_V1,
+  SCHEMA_V2_SQL,
+  SCHEMA_V3_SQL
+)
+
+/**
+ * 冻结的 v4 快照：验证 `v4 → v5`（只差 `voided_periods` 两列）。
+ * 用真实 v4 结构造库、跑迁移、再跑一次，是 schema 改动唯一可信的幂等证明。
+ */
+export const SCHEMA_V4_SNAPSHOT_SQL = ddl(
+  ...tableList(4),
+  INDEXES_V1,
+  SCHEMA_V2_SQL,
+  SCHEMA_V3_SQL
+)
+
+/**
+ * 冻结的 v5 快照：验证 `v5 → v6`（edit_history 重建：加 before/after、transaction_id 可空 + SET NULL）。
+ * v5 的其余结构（含上一轮刚加的 `voided_periods`）原样保留，不许动。
+ */
+export const SCHEMA_V5_SNAPSHOT_SQL = ddl(
+  ...tableList(5),
   INDEXES_V1,
   SCHEMA_V2_SQL,
   SCHEMA_V3_SQL

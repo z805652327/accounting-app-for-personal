@@ -100,7 +100,9 @@ describe('审查 C：软删除 → 衍生数据失效', () => {
     }
     expect(depTxIds.length).toBeGreaterThanOrEqual(2)
 
-    await repo.softDelete(depTxIds[0]) // 删掉一期
+    // 删掉一期（v4 打标后折旧凭证是 source='depreciation'，仓储层的 softDelete 会**正确拒绝**；
+    // 本用例要验的是「报表口径要不要排除软删分录」，所以直接翻标志位模拟一条历史脏数据）
+    await db.execute('UPDATE transactions SET is_deleted = 1, deleted_at = ? WHERE id = ?', ['2026-03-31', depTxIds[0]])
 
     await b.process({
       txType: 'asset_dispose', txDate: '2026-04-01', amount: 12000,

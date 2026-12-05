@@ -36,9 +36,23 @@
 
     <div class="section" v-if="history.length">
       <div class="section-title">编辑历史</div>
-      <div v-for="h in history" :key="h.id" class="history-item">
-        <span class="h-time">{{ h.createdAt }}</span>
-        <span class="h-reason">{{ h.changeReason === 'user_edit' ? '用户编辑' : h.changeReason }}</span>
+      <!-- v6：分录级审计 —— 每条可展开看「分录前 → 分录后」摘要 -->
+      <div v-for="h in history" :key="h.id" class="history-block">
+        <div class="history-item" @click="toggleHistory(h)">
+          <span class="h-time">{{ h.createdAt }}</span>
+          <span :class="['h-reason', historyBadgeClass(h.changeReason)]">{{ historyReasonLabel(h.changeReason) }}</span>
+        </div>
+        <div v-if="expandedHistoryId === h.id" class="history-detail">
+          <template v-if="historySnapshots(h).length">
+            <div v-for="row in historySnapshots(h)" :key="row.label" class="snap-row">
+              <span class="snap-label">{{ row.label }}</span>
+              <span class="snap-value" :class="{ 'snap-empty': !row.value }">
+                {{ row.value ? row.value.split('|').join(' | ') : row.emptyText }}
+              </span>
+            </div>
+          </template>
+          <div v-else class="snap-empty">这条历史产生于 v6 之前，没有分录摘要。</div>
+        </div>
       </div>
     </div>
 
@@ -65,9 +79,41 @@ import {
 } from '@/repositories/transaction-repo'
 import type { EditHistory } from '@/types'
 
+/** `edit_history` 的 v6 新列不在 `src/types` 里（那边由别人维护），本地扩展 */
+type HistoryRow = EditHistory & { beforeJson?: string | null; afterJson?: string | null }
+
 const tx = ref<TransactionDetail | null>(null)
 const entries = ref<JournalEntryWithSubject[]>([])
-const history = ref<EditHistory[]>([])
+const history = ref<HistoryRow[]>([])
+
+// === v6 分录级审计：历史行展开 ===
+const expandedHistoryId = ref<number | null>(null)
+function toggleHistory(h: HistoryRow) {
+  expandedHistoryId.value = expandedHistoryId.value === h.id ? null : h.id
+}
+const HISTORY_LABELS: Record<string, string> = {
+  create: '新建', user_edit: '用户编辑', user_delete: '用户删除',
+  delete: '删除', restore: '恢复', permanent_delete: '彻底删除',
+  year_end_close: '年末结账', opening_balance_repaired: '期初修复',
+  side_effect_unresolved: '副作用未决',
+}
+function historyReasonLabel(reason: string): string {
+  return HISTORY_LABELS[reason] ?? reason
+}
+function historyBadgeClass(reason: string): string {
+  if (reason === 'delete' || reason === 'permanent_delete' || reason === 'user_delete') return 'h-danger'
+  if (reason === 'restore' || reason === 'create') return 'h-ok'
+  if (reason === 'side_effect_unresolved' || reason === 'opening_balance_repaired') return 'h-warn'
+  return ''
+}
+/** 有任意一侧摘要就展示两行（另一侧显示"（无）"），便于肉眼对照 */
+function historySnapshots(h: HistoryRow): Array<{ label: string; value: string | null; emptyText: string }> {
+  if (h.beforeJson == null && h.afterJson == null) return []
+  return [
+    { label: '分录前', value: h.beforeJson ?? null, emptyText: '（无：此前不存在）' },
+    { label: '分录后', value: h.afterJson ?? null, emptyText: '（无：已删除）' },
+  ]
+}
 
 /**
  * v4 的 `transactions.source`：`manual` 以外的都是系统凭证（期初建账 / 年末结账 …）。
@@ -82,6 +128,11 @@ const systemVoucherHint = computed(() => {
   const s = (tx.value as unknown as { source?: string } | null)?.source
   if (s === 'opening') return '这是「期初建账」凭证，不能在这里改或删；要调整请到「设置 → 资产初始化」'
   if (s === 'year_end_close') return '这是「年末结账」凭证，不能在这里改或删；要重做请到「设置 → 年末结账」'
+  if (s === 'depreciation') return '这是系统自动生成的折旧凭证，不能在这里改或删；如需修正请到「设置 → 折旧管理」作废本期'
+  if (s === 'amortization') return '这是系统自动生成的摊销凭证，不能在这里改或删；如需修正请到「设置 → 摊销管理」作废本期'
+  if (s === 'recurring') return '这是「定期记账」自动生成的凭证，不能在这里改或删；请到「设置 → 定期记账」调整规则'
+  if (s === 'transfer_between_accounts') return '这是系统生成的账户划转凭证，不能在这里改或删'
+  if (s === 'depreciation_void' || s === 'amortization_void') return '这是「作废本期」生成的冲回凭证，不能在这里改或删'
   return '这是系统自动生成的凭证，不能在这里改或删'
 })
 /** 分录科目名：查不到时才退回 id，方便排查而不是静默显示内部编号 */
@@ -156,7 +207,8 @@ function deleteTx() {
       // 列表能看到、金额和报表永远不认，账实分离且不可自愈。
       // 物理删除（含级联清分录）只走 TransactionRepository.permanentDelete。
       await repo.softDelete(tx.value!.id)
-      await repo.recordEditHistory(tx.value!.id, 'user_delete', { deleted: { old: false, new: true } })
+      // 不要再手动记一条 user_delete：`softDelete` 自己会写 reason='delete' + 分录摘要，
+      // 这里再写一条会让一次删除产生两条历史（v6 起）。
       uni.showToast({ title: '已删除' })
       setTimeout(() => uni.navigateBack(), 1000)
     }
@@ -196,5 +248,22 @@ onLoad((opt) => {
 .entry-subject { flex: 1; color: #6B6560; }
 .entry-amount { font-family: 'DM Mono', monospace; font-weight: 500; }
 .history-item { display: flex; justify-content: space-between; padding: 3px 0; font-size: 11px; color: #9E9790; }
+.h-ok { color: #2D7D7A; }
+.h-danger { color: #C44536; }
+.h-warn { color: #B7791F; }
+.history-detail { padding: 2px 0 6px; }
+.snap-row { display: flex; flex-direction: column; margin-bottom: 4px; }
+.snap-label { font-size: 10px; color: #9E9790; }
+.snap-value {
+  font-family: 'DM Mono', 'Courier New', monospace;
+  font-size: 11px;
+  line-height: 1.5;
+  color: #3A3531;
+  word-break: break-all;
+  background: #F6F2EC;
+  border-radius: 4px;
+  padding: 3px 5px;
+}
+.snap-empty { font-size: 11px; color: #9E9790; }
 .action-bar { display: flex; gap: 8px; margin-top: 10px; }
 </style>

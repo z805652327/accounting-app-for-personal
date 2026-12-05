@@ -13,12 +13,14 @@ import { seedDatabase } from './seed'
  *   v1 → v2：deleted_at + 频率 5 值 + amort FK→accounts + 6 索引（DB-01/02/03/05）
  *   v2 → v3：investment_lots.transaction_id + idx_lots_tx
  *   v3 → v4：transactions.source + 修复历史「单腿期初凭证」+ 系统凭证打标
+ *   v4 → v5：depreciation_configs / amortization_schedules 加 voided_periods
+ *   v5 → v6：edit_history 加 before_json/after_json + transaction_id 可空（ON DELETE SET NULL）
  *   v1 → v4：上面各步依次执行（同一条链，天然幂等、可重入）
  *
  * DB-01 的根因：旧实现在「建表 + seed」之后才读版本号，而且版本块里没有任何升级语句，
  * 于是 `ALTER TABLE ... ADD COLUMN` 对老库永不生效。现在顺序反过来：先读版本 → 按版本走迁移。
  */
-export const DB_VERSION = 4
+export const DB_VERSION = 6
 
 const VERSION_KEY = 'db_version'
 
@@ -243,7 +245,10 @@ async function rebuildAmortizationSchedules(db: IDatabase): Promise<void> {
   await rebuildTable(
     db,
     'amortization_schedules',
-    amortizationSchedulesDdl('amortization_schedules__v2_new'),
+    // v5：重建时直接用**最新**形状（含 voided_periods），
+    // 这样「v1 升级上来的库」与「新建库」逐字相同（WA-migration 的等价性断言），
+    // 后面 v4→v5 的 ALTER 见到列已存在就跳过（幂等）。
+    amortizationSchedulesDdl('amortization_schedules__v2_new', true),
     [
       'id', 'transaction_id', 'l3_subject_id', 'total_amount', 'periods',
       'amount_per_period', 'remaining_periods', 'start_date', 'is_active', 'created_at',
@@ -489,6 +494,95 @@ async function migrateV3ToV4(db: IDatabase): Promise<void> {
   await tagSystemVouchers(db)
 }
 
+// ============================================================
+// v4 → v5：depreciation_configs / amortization_schedules 增加 voided_periods
+// ============================================================
+
+/**
+ * 给一张表补 `voided_periods`。幂等：
+ *   ① 表不存在 → 跳过（老库没这张表时由 SCHEMA_BASE_SQL 事后补齐，补出来就是 v5 结构）；
+ *   ② 列已存在 → 跳过；
+ *   ③ 并发/手工补过导致 duplicate column → 视为成功。
+ *
+ * 不回填：默认 `''`（= 没有作废期间），语义与"从未作废"完全一致。
+ */
+async function addVoidedPeriodsColumn(db: IDatabase, table: string): Promise<void> {
+  if (!(await tableExists(db, table))) return
+  const cols = await tableColumns(db, table)
+  if (cols.includes('voided_periods')) return
+  try {
+    await db.execute(`ALTER TABLE ${table} ADD COLUMN voided_periods TEXT NOT NULL DEFAULT ''`)
+  } catch (e) {
+    if (!/duplicate column/i.test(String((e as Error)?.message ?? e))) throw e
+  }
+}
+
+/** v4 → v5 的全部改动。可重复执行。 */
+async function migrateV4ToV5(db: IDatabase): Promise<void> {
+  await addVoidedPeriodsColumn(db, 'depreciation_configs')
+  await addVoidedPeriodsColumn(db, 'amortization_schedules')
+}
+
+// ============================================================
+// v5 → v6：edit_history 分录级审计（重建表）
+// ============================================================
+
+/**
+ * 为什么要**重建**表而不是「加两列」：
+ *
+ * 审计表必须 append-only（`sql-guard.cjs` 会拒绝 `UPDATE`/`DELETE edit_history`，
+ * 仓储层也不提供删改入口）。而 v5 的 `edit_history.transaction_id` 是
+ * `NOT NULL` + 普通外键（RESTRICT，实测删父行直接 `FOREIGN KEY constraint failed`）——
+ * 也就是说"彻底删除交易"必然要先 `DELETE FROM edit_history`，与 append-only 直接冲突。
+ *
+ * 三条路里选最稳的一条：
+ *   a) 转存到 `edit_history_archive` 再删 —— 仍然要 `DELETE edit_history`，被 guard 拦；
+ *   b) 墓碑写进独立 `audit_tombstones` 表 —— 老历史还得删，同样被拦，且多一张表、两处查询；
+ *   c) **重建 edit_history：transaction_id 改成可空 + `ON DELETE SET NULL`** ——
+ *      删交易时审计行自动留下来（外键置空），全程不需要任何 DELETE，append-only 自洽。
+ *
+ * 选 (c)：`edit_history` 是**叶子表**（没有任何表引用它），重建风险最小；
+ * 旧行原样搬过去（`before_json`/`after_json` 保持 NULL，不造假数据），索引
+ * `idx_eh_tx` 由 `SCHEMA_V2_SQL` 在迁移末尾重建。整段在 runMigrations 的同一个事务里。
+ */
+async function rebuildEditHistoryV6(db: IDatabase): Promise<void> {
+  if (!(await tableExists(db, 'edit_history'))) return
+  const cols = await tableColumns(db, 'edit_history')
+  const sql = (await tableSql(db, 'edit_history')) ?? ''
+  const hasBefore = cols.includes('before_json') && cols.includes('after_json')
+  const nullable = /transaction_id\s+INTEGER\s*,/i.test(sql) && !/transaction_id\s+INTEGER\s+NOT\s+NULL/i.test(sql)
+  const setNull = /ON\s+DELETE\s+SET\s+NULL/i.test(sql)
+  if (hasBefore && nullable && setNull) return // 已是 v6 结构
+
+  const tmp = 'edit_history__v2_new' // 沿用 guard 认识的临时表名后缀
+  const beforeExpr = cols.includes('before_json') ? 'before_json' : 'NULL'
+  const afterExpr = cols.includes('after_json') ? 'after_json' : 'NULL'
+
+  await db.execute(`DROP TABLE IF EXISTS ${tmp}`)
+  await db.execute(`CREATE TABLE IF NOT EXISTS ${tmp} (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  transaction_id INTEGER,
+  change_reason TEXT NOT NULL,
+  changes TEXT NOT NULL,
+  before_json TEXT,
+  after_json TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+  FOREIGN KEY (transaction_id) REFERENCES transactions(id) ON DELETE SET NULL
+);`)
+  await db.execute(
+    `INSERT INTO ${tmp} (id, transaction_id, change_reason, changes, before_json, after_json, created_at)
+     SELECT id, transaction_id, change_reason, changes, ${beforeExpr}, ${afterExpr}, created_at
+       FROM edit_history`
+  )
+  await db.execute('DROP TABLE edit_history')
+  await db.execute(`ALTER TABLE ${tmp} RENAME TO edit_history`)
+}
+
+/** v5 → v6 的全部改动。可重复执行。 */
+async function migrateV5ToV6(db: IDatabase): Promise<void> {
+  await rebuildEditHistoryV6(db)
+}
+
 /** v2 → v3 的全部结构改动。可重复执行。 */
 async function migrateV2ToV3(db: IDatabase): Promise<void> {
   await addLotTransactionId(db)
@@ -533,6 +627,8 @@ export async function runMigrations(db: IDatabase): Promise<void> {
       if (current < 2) await migrateV1ToV2(db)
       if (current < 3) await migrateV2ToV3(db)
       if (current < 4) await migrateV3ToV4(db)
+      if (current < 5) await migrateV4ToV5(db)
+      if (current < 6) await migrateV5ToV6(db)
     }
     // 新库：一次建成 v3 表结构；老库：补齐历史版本里可能缺失的表（IF NOT EXISTS，不动既有表）
     await db.execute(SCHEMA_BASE_SQL)
@@ -563,3 +659,4 @@ export async function schemaStatus(db: IDatabase): Promise<{
   }
   return { version, indexes }
 }
+

@@ -7,11 +7,38 @@ const DEP_COLS = `id, account_id as accountId, asset_name as assetName,
   original_value as originalValue, residual_value as residualValue,
   useful_months as usefulMonths, method,
   depreciation_subject_id as depreciationSubjectId, start_date as startDate,
-  is_active as isActive, created_at as createdAt`
+  is_active as isActive, voided_periods as voidedPeriods, created_at as createdAt`
 
 const round2 = (n: number) => Math.round((n || 0) * 100) / 100
 /** 分录方向 */
 type Direction = 'debit' | 'credit'
+
+/** 带 voided_periods 的配置行（`DepreciationConfig` 类型在 types/ 里还没这一列，这里本地扩展） */
+export type DepreciationConfigRow = DepreciationConfig & { voidedPeriods?: string | null }
+
+/** 自然月键：`YYYY-MM`（作废期间以它为单位存储） */
+export type PeriodKey = string
+
+/** `'a','b'` → `["a","b"]`；任何坏数据都当空数组（不抛，避免一条脏行让整页打不开） */
+export function parseVoidedPeriods(raw: string | null | undefined): PeriodKey[] {
+  const text = String(raw ?? '').trim()
+  if (!text) return []
+  try {
+    const arr = JSON.parse(text)
+    if (!Array.isArray(arr)) return []
+    return arr
+      .map(v => String(v).trim())
+      .filter(v => /^\d{4}-\d{2}$/.test(v))
+  } catch {
+    return []
+  }
+}
+
+/** 规范化后序列化：去重 + 升序，空数组 -> `''`（与列默认值一致） */
+export function serializeVoidedPeriods(list: PeriodKey[]): string {
+  const uniq = Array.from(new Set(list.filter(v => /^\d{4}-\d{2}$/.test(v)))).sort()
+  return uniq.length > 0 ? JSON.stringify(uniq) : ''
+}
 
 interface EntryRow {
   subjectId: number
@@ -25,6 +52,16 @@ interface SchedulePeriod {
   period: number
   dueDate: string
   amount: number
+}
+
+/** 「作废本期」列表的一项（设置页用） */
+export interface DepreciationPeriodState {
+  period: number
+  dueDate: string
+  key: PeriodKey
+  amount: number
+  status: 'voided' | 'posted' | 'pending' | 'future' | 'unposted'
+  transactionId: number | null
 }
 
 /**
@@ -65,12 +102,19 @@ export class DepreciationService {
               useful_months as usefulMonths, method,
               depreciation_subject_id as depreciationSubjectId, start_date as startDate,
               CASE WHEN ${DepreciationService.effectiveActive('dc')} THEN 1 ELSE 0 END as is_active,
+              ${DepreciationService.voidedPeriodsSelect('dc')},
               created_at as createdAt
        FROM depreciation_configs dc
        WHERE ${DepreciationService.effectiveActive('dc')}
          AND ${DepreciationService.purchaseAlive('dc')}
        ORDER BY dc.start_date`
     )
+  }
+
+  /** v5 列可能还没迁移到位（老库直接跑旧代码路径）→ 缺列时给空串，不让整页崩 */
+  private static voidedPeriodsSelect(alias: string): string {
+    void alias
+    return "COALESCE(voided_periods, '') as voidedPeriods"
   }
 
   /**
@@ -119,6 +163,7 @@ export class DepreciationService {
               useful_months as usefulMonths, method,
               depreciation_subject_id as depreciationSubjectId, start_date as startDate,
               CASE WHEN ${DepreciationService.effectiveActive('dc')} THEN 1 ELSE 0 END as is_active,
+              ${DepreciationService.voidedPeriodsSelect('dc')},
               created_at as createdAt
        FROM depreciation_configs dc WHERE dc.id = ?`,
       [id]
@@ -348,12 +393,16 @@ export class DepreciationService {
     }
 
     const entryDate = localDateString(item.dueDate)
+    const periodKey = entryDate.slice(0, 7)
+    if (parseVoidedPeriods((config as DepreciationConfigRow).voidedPeriods).includes(periodKey)) {
+      throw new Error(`该期（${periodKey}）已作废，不能再计提`)
+    }
     const depExpenseId = await this.resolve.id(50701)
 
     await this.withTransaction(async () => {
       const txId = await this.db.insert(
-        `INSERT INTO transactions (tx_type, tx_date, amount, subject_id, l3_subject_id, account_id, note)
-         VALUES ('expense', ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO transactions (tx_type, tx_date, amount, subject_id, l3_subject_id, account_id, note, source)
+         VALUES ('expense', ?, ?, ?, ?, ?, ?, 'depreciation')`,
         [entryDate, amount, depExpenseId, config.accountId, config.accountId,
          `折旧：${config.assetName}`]
       )
@@ -398,6 +447,155 @@ export class DepreciationService {
     return schedule.length > 0 ? schedule[0].amount : 0
   }
 
+  // ── v5「作废本期」 ─────────────────────────────────────────
+
+  /**
+   * 列出该配置每一期的状态（供设置页的「作废本期」列表使用）。
+   *
+   * 状态口径：`voided` 已作废 > `posted` 已计提 > `pending` 待办未处理 > `future` 未到期 > `unposted`。
+   * 金额取「该期理论金额」（末期倒挤），列表只用于展示与二次确认。
+   */
+  async listPeriods(configId: number, now: string = todayStr()): Promise<DepreciationPeriodState[]> {
+    const cfg = await this.findById(configId)
+    if (!cfg) throw new Error('折旧配置不存在')
+    const today = localDateString(now)
+    const start = localDateString(cfg.startDate)
+    const months = Math.max(1, cfg.usefulMonths)
+    const voided = new Set(parseVoidedPeriods((cfg as DepreciationConfigRow).voidedPeriods))
+    const monthly = round2(round2(cfg.originalValue - cfg.residualValue) / months)
+
+    const postedRows = await this.db.query<{ entryDate: string; txId: number }>(
+      `SELECT je.entry_date as entryDate, t.id as txId
+         FROM journal_entries je
+         JOIN transactions t ON t.id = je.transaction_id AND t.is_deleted = 0
+        WHERE je.l3_subject_id = ? AND je.subject_id = ? AND je.direction = 'credit'
+          AND COALESCE(t.source, 'manual') <> 'depreciation_void'`,
+      [cfg.accountId, cfg.depreciationSubjectId]
+    )
+    const posted = new Map<string, number>()
+    for (const r of postedRows) posted.set(localDateString(r.entryDate), Number(r.txId))
+
+    const pendingRows = await this.db.query<{ dueDate: string }>(
+      `SELECT due_date as dueDate FROM pending_items
+        WHERE item_type = 'depreciation' AND reference_id = ? AND is_done = 0`,
+      [cfg.id]
+    )
+    const pending = new Set(pendingRows.map(r => localDateString(r.dueDate)))
+
+    const out: DepreciationPeriodState[] = []
+    for (let period = 1; period <= months; period++) {
+      const dueDate = addMonths(start, period)
+      const key = dueDate.slice(0, 7)
+      const amount = period >= months
+        ? round2(round2(cfg.originalValue - cfg.residualValue) - monthly * (months - 1))
+        : monthly
+      let status: DepreciationPeriodState['status']
+      if (voided.has(key)) status = 'voided'
+      else if (posted.has(dueDate)) status = 'posted'
+      else if (pending.has(dueDate)) status = 'pending'
+      else if (dueDate > today) status = 'future'
+      else status = 'unposted'
+      out.push({ period, dueDate, key, amount, status, transactionId: posted.get(dueDate) ?? null })
+    }
+    return out
+  }
+
+  /**
+   * 作废某一期（`YYYY-MM`）：**冲回该期费用 + 该期永久跳过**。
+   *
+   * - 冲回凭证：科目/方向与原文对调、金额相同，`source='depreciation_void'`，
+   *   `tx_type` 与原凭证一致，`note='折旧作废：<资产> <期间>'`；日期沿用该期到期日
+   *   （这样冲回落在**同一期间**，当月利润表净额为 0）。
+   * - 幂等：同一期第二次作废直接抛「已作废」，什么都不写。
+   * - 该期若还没计提（只有待办）：不写反向凭证，只把待办标记为已忽略并记入作废列表。
+   */
+  async voidPeriod(
+    configId: number,
+    periodKey: string,
+    now: string = todayStr(),
+  ): Promise<{ reversedEntries: number; amount: number }> {
+    if (!/^\d{4}-\d{2}$/.test(periodKey)) throw new Error(`期间格式应为 YYYY-MM：${periodKey}`)
+    const cfg = await this.findById(configId)
+    if (!cfg) throw new Error('折旧配置不存在')
+
+    const start = localDateString(cfg.startDate)
+    const months = Math.max(1, cfg.usefulMonths)
+    const period = monthsBetween(start, `${periodKey}-01`)
+    if (!(period >= 1 && period <= months)) {
+      throw new Error(`期间 ${periodKey} 不在该折旧计划范围内（共 ${months} 期）`)
+    }
+    // 期次 ↔ 期间键必须对得上（防止 '2026-13' 这类被 monthsBetween 归一化成第 12 期）
+    const dueDate = addMonths(start, period)
+    if (dueDate.slice(0, 7) !== periodKey) {
+      throw new Error(`期间 ${periodKey} 不在该折旧计划范围内（共 ${months} 期）`)
+    }
+    void now
+    const voided = parseVoidedPeriods((cfg as DepreciationConfigRow).voidedPeriods)
+    if (voided.includes(periodKey)) {
+      throw new Error(`该期（${periodKey}）已作废，不能重复作废`)
+    }
+    let reversedEntries = 0
+    let amount = 0
+
+    await this.withTransaction(async () => {
+      // 找到该期已计提的原凭证（贷方 = 累计折旧科目、l3 = 资产账户、entry_date = 该期到期日）
+      const voucher = await this.db.queryOne<{
+        id: number; txType: string; amount: number; subjectId: number; accountId: number | null
+      }>(
+        `SELECT t.id as id, t.tx_type as txType, t.amount as amount,
+                t.subject_id as subjectId, t.account_id as accountId
+           FROM transactions t
+           JOIN journal_entries je ON je.transaction_id = t.id
+          WHERE t.is_deleted = 0
+            AND je.entry_date = ? AND je.l3_subject_id = ? AND je.subject_id = ?
+            AND je.direction = 'credit'
+            AND COALESCE(t.source, 'manual') <> 'depreciation_void'
+          ORDER BY t.id DESC LIMIT 1`,
+        [dueDate, cfg.accountId, cfg.depreciationSubjectId]
+      )
+
+      if (voucher) {
+        const legs = await this.db.query<EntryRow>(
+          `SELECT subject_id as subjectId, l3_subject_id as l3SubjectId,
+                  direction as direction, amount as amount
+             FROM journal_entries WHERE transaction_id = ? ORDER BY id`,
+          [voucher.id]
+        )
+        const reverseTxId = await this.db.insert(
+          `INSERT INTO transactions (tx_type, tx_date, amount, subject_id, l3_subject_id, account_id, note, source)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'depreciation_void')`,
+          [voucher.txType, dueDate, round2(voucher.amount), voucher.subjectId,
+           cfg.accountId, voucher.accountId, `折旧作废：${cfg.assetName} ${periodKey}`]
+        )
+        for (const leg of legs) {
+          if (!(leg.amount > 0)) continue
+          await this.insertEntry(reverseTxId, {
+            subjectId: leg.subjectId,
+            l3SubjectId: leg.l3SubjectId,
+            direction: leg.direction === 'debit' ? 'credit' : 'debit',
+            amount: round2(leg.amount),
+          }, dueDate)
+          reversedEntries++
+        }
+        amount = round2(voucher.amount)
+      }
+
+      // 该期的待办（若还没处理）标记成「已忽略」——避免用户再去点它
+      await this.db.execute(
+        `UPDATE pending_items SET is_done = -1
+          WHERE item_type = 'depreciation' AND reference_id = ? AND due_date = ? AND is_done = 0`,
+        [cfg.id, dueDate]
+      )
+
+      await this.db.execute(
+        'UPDATE depreciation_configs SET voided_periods = ? WHERE id = ?',
+        [serializeVoidedPeriods([...voided, periodKey]), cfg.id]
+      )
+    })
+
+    return { reversedEntries, amount }
+  }
+
   // ── 内部工具 ────────────────────────────────────────────────
 
   /**
@@ -430,16 +628,22 @@ export class DepreciationService {
 
     // 硬上界：还剩多少可折旧额（含历史超额/改参数后的偏差）
     const accumulated = await this.getAccumulatedDepreciation(cfg.accountId)
-    let budget = round2(total - accumulated)
+    // v5「作废某期」：累计折旧已经净掉了作废额（借 151xx 冲回），
+    // 但作废是**永久跳过**——不能靠后期加宽月额把它补回来，否则等于没作废。
+    // 所以剩余预算要再减一次"已冲回的金额"：budget = 总额 − 已计提（不含作废）。
+    const voidedReversed = await this.voidedReversalAmount(cfg.accountId, cfg.depreciationSubjectId)
+    let budget = round2(total - accumulated - voidedReversed)
     if (budget <= 0) return []
 
     const monthly = round2(total / months)
     const handled = await this.handledPeriods(cfg, start)
+    const voided = new Set(parseVoidedPeriods((cfg as DepreciationConfigRow).voidedPeriods))
     const out: SchedulePeriod[] = []
 
     for (let period = 1; period <= months; period++) {
       const dueDate = addMonths(start, period)          // 10 字符
       if (!opts.ignoreDueDate && dueDate > today) break  // P2-1: 不产生未来日期
+      if (voided.has(dueDate.slice(0, 7))) continue      // v5: 已作废期间永久跳过
       if (handled.has(period)) continue
 
       // 最后一期用「剩余可折旧额」倒挤：
@@ -495,7 +699,29 @@ export class DepreciationService {
     )
     for (const row of entryRows) add(row.entryDate)
 
+    // v5：作废的期间同样算"已处理"——否则 buildSchedule 会把它重新生成出来
+    for (const key of parseVoidedPeriods((cfg as DepreciationConfigRow).voidedPeriods)) {
+      add(`${key}-01`)
+    }
+
     return periods
+  }
+
+  /**
+   * v5：该资产已作废金额（作废凭证的借方合计）。
+   * 累计折旧是 `贷 − 借` 的净额，作废冲回已经把累计折旧压回去；
+   * 剩余预算要再减掉这一块，作废才是"永久跳过"而不是"挪到后面几期再提"。
+   */
+  private async voidedReversalAmount(accountId: number, depSubjectId: number): Promise<number> {
+    const row = await this.db.queryOne<{ amt: number | null }>(
+      `SELECT SUM(je.amount) as amt
+         FROM journal_entries je
+         JOIN transactions t ON t.id = je.transaction_id AND t.is_deleted = 0
+        WHERE t.source = 'depreciation_void'
+          AND je.l3_subject_id = ? AND je.subject_id = ? AND je.direction = 'debit'`,
+      [accountId, depSubjectId]
+    )
+    return round2(row?.amt ?? 0)
   }
 
   /** 已被处理（已执行 1 / 已忽略 -1）的期次数 —— 报表/诊断口径 */

@@ -172,10 +172,11 @@ describe('JournalEntryBuilder — update (edit transaction)', () => {
 
     // Verify edit history was recorded
     const history = await db.query<any>(
-      'SELECT * FROM edit_history WHERE transaction_id = ?', [transactionId]
+      'SELECT * FROM edit_history WHERE transaction_id = ? ORDER BY id', [transactionId]
     )
-    expect(history.length).toBe(1)
-    expect(history[0].changeReason).toBe('user_edit')
+    // v6 起「新建」本身也留一条 create（分录级审计），所以是 2 条：create + user_edit
+    expect(history.length).toBe(2)
+    expect(history.map((h: any) => h.changeReason)).toEqual(['create', 'user_edit'])
   })
 
   it('should update and replace journal entries', async () => {

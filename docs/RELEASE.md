@@ -35,6 +35,52 @@
 - [ ] **6. 发完之后核对三件事**：Release 页上资产名是 `FinBook-<version>.apk`（**没有** `-debugkey` 后缀）、
       `.sha256` 与文件一致、Release 说明里的 versionCode 正确。
 
+### 一次性准备：签名密钥交给谁？（最常见的困惑）
+
+**keystore 不需要交给任何人 —— 包括我。** 它是一枚私钥，只应该待在两三个地方：你的本机、一个离线备份、以及 GitHub 的加密 Secret（Secret 是加密存储、写入后连你都读不回来，CI 只在构建时解密）。
+
+交接的正确形状是"**两端**"，不是"把文件给别人"：
+
+```
+你的本机                        GitHub（加密 Secrets）
+finbook-release.jks      ──►    ANDROID_KEYSTORE_BASE64   = 该文件的 base64
+KEYS.txt（口令/别名）    ──►    ANDROID_KEYSTORE_PASSWORD = storepass
+                                ANDROID_KEY_ALIAS         = alias
+                                ANDROID_KEY_PASSWORD      = keypass
+```
+
+两条路，选一条：
+
+**A. 已经在这台机器上生成好了（推荐，本仓库当前状态）**
+
+keystore 与口令在仓库**之外**的目录里（故意不放仓库，避免误提交）：
+
+```
+D:\临时项目\dsh test\finbook-release\
+  finbook-release.jks        签名私钥（10950 天有效期 ≈ 30 年）
+  KEYS.txt                   4 个值（含 base64 全文）
+  新建设备签名.ps1            需要重新生成时跑这个（会覆盖旧的，谨慎）
+```
+
+你要做的只有一步：把 `KEYS.txt` 里的 4 个值粘到
+`Settings → Secrets and variables → Actions → New repository secret`（4 次）。
+（`gh` CLI 版本，装好后可一条命令一个：`gh secret set ANDROID_KEY_ALIAS --body finbook` 等。）
+
+**B. 自己想亲手生成**
+
+```powershell
+keytool -genkeypair -v -keystore finbook-release.jks -alias finbook `
+  -keyalg RSA -keysize 4096 -validity 10950 `
+  -storepass "<自己定的15位以上口令>" -keypass "<同上>"
+```
+然后把 `finbook-release.jks` 做 base64（`[Convert]::ToBase64String([IO.File]::ReadAllBytes("finbook-release.jks"))`）配 4 个 Secret。
+
+**三条硬事实**
+
+1. **丢了口令 = 永久失去升级能力**。已经发出去的包用的是这把私钥，换个新的 Android 会拒绝覆盖安装（`INSTALL_FAILED_UPDATE_INCOMPATIBLE`），用户只能卸载 —— 而账本在应用私有目录，卸载即删。所以：`KEYS.txt` 必须另存一份到密码管理器或 U 盘。
+2. **首次发布之前换密钥是免费的**（没有用户装过）；发布之后就锁死了。这也是为什么现在不让你发 debug 包。
+3. **不要提交到仓库**。`finbook-release.jks` / `KEYS.txt` 都不在 `.gitignore` 保护范围内的时候不要 `git add -A`；当前它们放在仓库外的目录，天然安全。
+
 
 ---
 

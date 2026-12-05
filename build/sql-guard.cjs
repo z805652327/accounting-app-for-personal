@@ -56,8 +56,18 @@ const KNOWN_TABLES = [
   'user_indicators',
 ]
 
-/** 只有这两张表在 migrations.ts 里走「建新表→DROP 旧表→RENAME」的重建流程 */
-const REBUILDABLE_TABLES = ['recurring_rules', 'amortization_schedules']
+/**
+ * 在 migrations.ts 里走「建新表→DROP 旧表→RENAME」重建流程的表。
+ * （v6 起 edit_history 也要重建：transaction_id 改可空 + ON DELETE SET NULL）
+ */
+const REBUILDABLE_TABLES = ['recurring_rules', 'amortization_schedules', 'edit_history']
+
+/**
+ * 只追加的审计表：`UPDATE`/`DELETE`/`REPLACE` 一律拒绝。
+ * 审计的价值在于完整性 —— 允许改写等于给自己留了一条"改完再删"的路。
+ * 需要留痕就再写一条新记录（INSERT 放行）。
+ */
+const APPEND_ONLY_TABLES = new Set(['edit_history'])
 
 const KNOWN_TABLE_SET = new Set(KNOWN_TABLES)
 const REBUILDABLE_SET = new Set(REBUILDABLE_TABLES)
@@ -624,6 +634,26 @@ function createGuard(options) {
     }
   }
 
+  /**
+   * 审计表（edit_history）只追加：`UPDATE` / `DELETE` / `REPLACE` 一律拒绝。
+   *
+   * 为什么必须在 guard 层拦：仓储层已经没有任何改/删 edit_history 的入口，
+   * 但只要有人能拼一句 SQL 打过来（脚本、导入、未来某个 bug），"改完再删"就能把痕迹抹干净。
+   * 允许的路径只有 INSERT（留痕），包括"彻底删除交易"时的墓碑 —— v6 起删交易靠
+   * `ON DELETE SET NULL` 自动把审计行与交易解绑，**不需要任何 DELETE edit_history**。
+   */
+  function checkAuditAppendOnly(info) {
+    const table = normIdent(info.table || '').toLowerCase()
+    if (!APPEND_ONLY_TABLES.has(table)) return
+    const verb = String(info.verb || '').toUpperCase()
+    if (verb === 'UPDATE' || verb === 'DELETE' || verb === 'REPLACE') {
+      throw new GuardError(
+        'AUDIT_APPEND_ONLY',
+        `edit_history 是只追加的审计表，禁止 ${verb}；需要更正请再写一条新记录（INSERT）。`,
+      )
+    }
+  }
+
   function checkAppSettingsWrite(verb, info, params) {
     if (info.table.toLowerCase() !== 'app_settings') return
     // 整表清空式 DML 一律拒绝（clearPin 是 WHERE key IN (?,?,?)，有 WHERE）
@@ -742,6 +772,7 @@ function createGuard(options) {
       if (isPinFailBookkeeping(info, params)) return info
       throw new GuardError('LOCKED_WRITE', '应用锁处于锁定状态，禁止任何写操作。')
     }
+    checkAuditAppendOnly(info)
     checkAppSettingsWrite(info.verb, info, params)
     return info
   }

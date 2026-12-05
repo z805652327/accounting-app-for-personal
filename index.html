@@ -4,6 +4,10 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
     <meta name="theme-color" content="#F2EFE9" />
+    <!-- 空 favicon：不写这一行，浏览器/WKWebView 会去请求 /favicon.ico，
+         在 Electron 的 finbook:// 协议下必然 404，控制台永远挂一条红色错误（真机实测到）。
+         等设计给了正式图标，把这里换成 <link rel="icon" href="./icon.png"> 即可。 -->
+    <link rel="icon" href="data:," />
     <title>FinBook · 个人账本</title>
     <!-- 首屏不加载任何远程字体 / 外部样式表：原先这里放着 Google Fonts 的预连接与样式表，
          等于每次启动都向第三方外发一次请求（隐私泄露），且国内丢包时首屏被拖慢。

@@ -170,8 +170,8 @@ describe('WA2-P2 schema v4：加列 + 单腿期初凭证幂等修复', () => {
       + `｜迁移前借贷差 ${beforeDiff} → 迁移后 ${await ledgerDiff(db)}`)
     expect(afterCols).toContain('source')
     expect(afterCols).toContain('deleted_at')
-    expect(await detectVersion(db)).toBe(4)
-    expect(DB_VERSION).toBe(4)
+    expect(await detectVersion(db)).toBe(DB_VERSION)
+    expect(DB_VERSION).toBe(6)
 
     // 全库借贷相等
     expect(await ledgerDiff(db)).toBe(0)
@@ -220,7 +220,7 @@ describe('WA2-P2 schema v4：加列 + 单腿期初凭证幂等修复', () => {
       .toEqual(snap.entries)
     expect(db.raw('SELECT id, transaction_id, change_reason FROM edit_history ORDER BY id')).toEqual(snap.history)
     expect(db.raw("SELECT name FROM sqlite_master WHERE type='index' ORDER BY name")).toEqual(snap.indexes)
-    expect(await detectVersion(db)).toBe(4)
+    expect(await detectVersion(db)).toBe(DB_VERSION)
     expect(await ledgerDiff(db)).toBe(0)
 
     await db.close()
@@ -248,7 +248,7 @@ describe('WA2-P2 schema v4：加列 + 单腿期初凭证幂等修复', () => {
     const before = db.raw('SELECT id, tx_type, amount, note FROM transactions ORDER BY id')
     await runMigrations(db)
 
-    expect(await detectVersion(db)).toBe(4)
+    expect(await detectVersion(db)).toBe(DB_VERSION)
     expect(db.cols('transactions')).toContain('source')
     expect(db.raw('SELECT id, tx_type, amount, note FROM transactions ORDER BY id')).toEqual(before)
     const src = await db.queryOne<any>('SELECT source AS s FROM transactions WHERE id = ?', [txId])
@@ -273,3 +273,4 @@ describe('WA2-P2 schema v4：加列 + 单腿期初凭证幂等修复', () => {
     await db.close()
   })
 })
+

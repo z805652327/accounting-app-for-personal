@@ -12,6 +12,24 @@ const SYSTEM_SOURCE_LABELS: Record<string, string> = {
   transfer_between_accounts: '账户划转',
 }
 
+/** 分录摘要串的长度上限（超出截断，见 `buildEntrySnapshot`） */
+const MAX_SNAPSHOT_CHARS = 2000
+
+/** 把各条腿的文本拼成摘要串；超长时截断并标注还剩几条 */
+function truncateSnapshot(parts: string[]): string {
+  const out: string[] = []
+  let len = 0
+  for (let i = 0; i < parts.length; i++) {
+    const add = (out.length > 0 ? 1 : 0) + parts[i].length
+    if (len + add > MAX_SNAPSHOT_CHARS) {
+      return `${out.join('|')}…(+${parts.length - i} 条)`
+    }
+    out.push(parts[i])
+    len += add
+  }
+  return out.join('|')
+}
+
 export interface TransactionRow extends Transaction {
   /** 软删除日期 YYYY-MM-DD，NULL = 未删除（schema v2 新增列） */
   deletedAt?: string | null
@@ -261,8 +279,9 @@ export class TransactionRepository {
   }
 
   /**
-   * RP-01: 软删除必须同时写 deleted_at = 今天（本地 YYYY-MM-DD），
-   * 后续 findDeleted / purgeExpired 的 30 天窗口一律以 deleted_at 为准。
+   * RP-01 + 审计：软删除必须同时写 deleted_at = 今天（本地 YYYY-MM-DD），
+   * 并且**留一条 edit_history**（reason='delete'，before=分录摘要，after=null）——
+   * 只翻标志位的话，事后没人能证明"删掉的那笔原本记了什么"。
    */
   async softDelete(id: number): Promise<void> {
     const current = await this.findById(id)
@@ -270,13 +289,18 @@ export class TransactionRepository {
     if (current.isDeleted) throw new Error('交易已被删除')
     if (current.archived) throw new Error('已归档的交易无法删除')
     await this.assertManualSource(id, '删除')
+    const snapshot = await this.buildEntrySnapshot(id)
     await this.db.execute(
       'UPDATE transactions SET is_deleted = 1, deleted_at = ? WHERE id = ?',
       [localDateStr(), id]
     )
+    await this.recordEditHistory(id, 'delete', { deleted: { old: false, new: true } }, {
+      before: snapshot,
+      after: null,
+    })
   }
 
-  /** Restore a soft-deleted transaction */
+  /** Restore a soft-deleted transaction（同样留痕：reason='restore'） */
   async restore(id: number): Promise<void> {
     const current = await this.findById(id)
     if (!current) throw new Error('交易不存在')
@@ -284,16 +308,25 @@ export class TransactionRepository {
     await this.db.execute(
       'UPDATE transactions SET is_deleted = 0, deleted_at = NULL WHERE id = ?', [id]
     )
+    const snapshot = await this.buildEntrySnapshot(id)
+    await this.recordEditHistory(id, 'restore', { deleted: { old: true, new: false } }, {
+      before: null,
+      after: snapshot,
+    })
   }
 
   /**
    * RP-02: 永久删除一条已软删除的交易及其所有从属数据。
    * - 守卫：只有已软删除（回收站里）的交易才能被物理删除，活跃交易必须先 softDelete。
-   * - 级联：journal_entries / edit_history / transaction_tags /
-   *         split_transactions / amortization_schedules / pending_items /
-   *         investment_lots / depreciation_configs
+   * - 级联：journal_entries / transaction_tags / split_transactions /
+   *         amortization_schedules / pending_items / investment_lots / depreciation_configs
    * - 全部 DELETE 包在一个 db.transaction 里（任一步失败整体回滚）。
-   * - 原先「归档交易先写冲回分录、随后又被自己删掉」的死代码已移除。
+   *
+   * **审计（v6）**：`edit_history` 是 append-only，这里既不删也不改它 ——
+   * 删交易前先写一条 `permanent_delete` 墓碑（before = 删除前的分录摘要），
+   * 再删 transactions 行；`edit_history.transaction_id` 是
+   * `ON DELETE SET NULL`，所以该交易的**全部**审计行会保留下来（外键置空），
+   * 事后仍能查"这笔被彻底删除时记了什么"。
    *
    * 审查 C 的 P0-1：这里原先漏了 `investment_lots` 与 `depreciation_configs` ——
    * 永久删除一笔投资买入后，持仓批次永久成孤儿，用户还能把不存在的持仓卖出去。
@@ -305,8 +338,15 @@ export class TransactionRepository {
     await this.assertManualSource(id, '永久删除')
 
     const assetAccountId = current.l3SubjectId ?? null
+    const snapshot = await this.buildEntrySnapshot(id)
 
     await this.db.transaction(async () => {
+      // ① 先留墓碑：写进 edit_history（append-only），此时交易还在，外键成立
+      await this.recordEditHistory(id, 'permanent_delete', {
+        permanentDelete: { old: false, new: true },
+      }, { before: snapshot, after: null })
+
+      // ② 再清子表（`edit_history` 不在其中 —— 它是审计，靠 SET NULL 保命）
       // pending_items 通过 reference_id 间接指向 amortization_schedules，
       // 必须在删 schedule 之前清掉（reference_id 没有外键约束，不会自动级联）。
       await this.db.execute(
@@ -323,10 +363,10 @@ export class TransactionRepository {
         await this.db.execute('DELETE FROM depreciation_configs WHERE account_id = ?', [assetAccountId])
       }
       await this.db.execute('DELETE FROM journal_entries WHERE transaction_id = ?', [id])
-      await this.db.execute('DELETE FROM edit_history WHERE transaction_id = ?', [id])
       await this.db.execute('DELETE FROM transaction_tags WHERE transaction_id = ?', [id])
       await this.db.execute('DELETE FROM split_transactions WHERE transaction_id = ?', [id])
       await this.db.execute('DELETE FROM amortization_schedules WHERE transaction_id = ?', [id])
+      // ③ 最后删主表：edit_history.transaction_id 由 FK 自动置 NULL（审计行存活）
       await this.db.execute('DELETE FROM transactions WHERE id = ?', [id])
     })
   }
@@ -436,19 +476,69 @@ export class TransactionRepository {
     })
   }
 
-  async recordEditHistory(transactionId: number, reason: string, changes: Record<string, {old: any, new: any}>): Promise<void> {
-    await this.db.insert(
-      'INSERT INTO edit_history (transaction_id, change_reason, changes) VALUES (?, ?, ?)',
-      [transactionId, reason, JSON.stringify(changes)]
-    )
-    // Keep only latest 10 records per transaction (spec 13.5)
-    await this.db.execute(
-      `DELETE FROM edit_history WHERE id IN (
-        SELECT id FROM edit_history WHERE transaction_id = ?
-        ORDER BY id DESC LIMIT -1 OFFSET 10
-      )`,
+  /**
+   * 分录摘要串（v6 审计用）：`code:方向:金额|…`
+   *
+   * - 只取 `subject_id` 对应的 **code**（科目被删/没 code 时用 `#<subjectId>` 兜底）；
+   * - 方向 `debit → D` / `credit → C`；金额固定两位小数；
+   * - 排序 `code → 方向 → 金额`，保证"同样分录 → 同样字符串"，便于 diff/比对；
+   * - 超长（> {@link MAX_SNAPSHOT_CHARS}）截断并以 `…(+N 条)` 结尾，
+   *   防止一笔几十行的分拆把库撑爆（实测 1 万笔 × 2 腿的库总量 < 3MB）。
+   */
+  async buildEntrySnapshot(transactionId: number): Promise<string | null> {
+    const rows = await this.db.query<{
+      code: string | null; subjectId: number; direction: string; amount: number
+    }>(
+      `SELECT s.code AS code, je.subject_id AS subjectId,
+              je.direction AS direction, je.amount AS amount
+         FROM journal_entries je
+         LEFT JOIN accounting_subjects s ON s.id = je.subject_id
+        WHERE je.transaction_id = ?
+        ORDER BY je.id`,
       [transactionId]
     )
+    if (rows.length === 0) return null
+
+    const parts = rows.map(r => {
+      const label = r.code ? String(r.code) : `#${Number(r.subjectId)}`
+      const dir = String(r.direction) === 'debit' ? 'D' : 'C'
+      const amt = (Math.round(Number(r.amount ?? 0) * 100) / 100).toFixed(2)
+      return { label, dir, amt, text: `${label}:${dir}:${amt}` }
+    })
+    parts.sort((a, b) => {
+      if (a.label !== b.label) return a.label < b.label ? -1 : 1
+      if (a.dir !== b.dir) return a.dir < b.dir ? -1 : 1
+      return Number(a.amt) - Number(b.amt)
+    })
+    return truncateSnapshot(parts.map(p => p.text))
+  }
+
+  /**
+   * 写一条审计记录（**只追加**：本类不提供任何 update/delete edit_history 的方法）。
+   *
+   * v6 起额外记 `before_json` / `after_json`（分录摘要串）。老参数形态保持兼容：
+   * 第三个参数仍是字段级 diff，`snapshots` 省略时两列为 NULL。
+   */
+  async recordEditHistory(
+    transactionId: number,
+    reason: string,
+    changes: Record<string, {old: any, new: any}>,
+    snapshots?: { before?: string | null; after?: string | null },
+  ): Promise<void> {
+    await this.db.insert(
+      `INSERT INTO edit_history (transaction_id, change_reason, changes, before_json, after_json)
+       VALUES (?, ?, ?, ?, ?)`,
+      [
+        transactionId,
+        reason,
+        JSON.stringify(changes ?? {}),
+        snapshots?.before ?? null,
+        snapshots?.after ?? null,
+      ]
+    )
+    // 注意：v6 起**不再裁剪**旧记录（旧实现保留最近 10 条）——
+    // 审计表的价值在于完整性，删旧行等于自己制造"无法举证"。
+    // 体积控制靠摘要串（见 buildEntrySnapshot 的截断），而不是删历史。
   }
 
   // === Journal Entry operations ===

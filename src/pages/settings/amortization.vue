@@ -1,6 +1,6 @@
 <template>
   <div class="page-list">
-    <div v-for="s in list" :key="s.id" class="card">
+    <div v-for="s in list" :key="s.id" class="card" @click="openPeriods(s)">
       <div class="card-header">
         <span class="card-title">摊销计划 #{{ s.id }}</span>
         <span class="card-badge" v-if="!s.isActive">已完成</span>
@@ -10,10 +10,29 @@
         <span>每期: ¥{{ s.amountPerPeriod.toFixed(2) }}</span>
         <span>剩余: {{ s.remainingPeriods }}/{{ s.periods }}期</span>
         <span>开始: {{ s.startDate }}</span>
+        <span v-if="voidedCount(s) > 0">已作废 {{ voidedCount(s) }} 期</span>
       </div>
     </div>
     <div v-if="list.length === 0" class="empty">暂无摊销计划</div>
     <el-button type="primary" class="fab" @click="showAdd">+ 新增摊销</el-button>
+
+    <!-- v5：作废某期 -->
+    <el-dialog v-model="showPeriodsPopup" title="作废某一期" width="460px" :close-on-click-modal="false">
+      <div style="font-size:12px;color:#9E9790;margin-bottom:10px">
+        作废 = 冲回该期摊销 + 该期永久跳过。需要重提请调整计划后重新生成。
+      </div>
+      <div v-if="periods.length === 0" class="empty">暂无可作废的期次</div>
+      <div v-for="p in periods" :key="p.key" class="period-row">
+        <span class="period-key">{{ p.key }}</span>
+        <span class="period-status">{{ periodStatusLabel(p.status) }}</span>
+        <span class="period-amount">¥{{ p.amount.toFixed(2) }}</span>
+        <el-button
+          size="small"
+          :disabled="p.status === 'voided' || p.status === 'future'"
+          @click.stop="doVoidPeriod(p)"
+        >{{ p.status === 'voided' ? '已作废' : '作废本期' }}</el-button>
+      </div>
+    </el-dialog>
 
     <el-dialog v-model="showAddPopup" title="新增摊销计划" width="400px" :close-on-click-modal="false">
       <el-form label-width="86px" size="default">
@@ -66,6 +85,9 @@ import type { AmortizationSchedule } from '@/types'
 const accountStore = useAccountStore()
 const list = ref<AmortizationSchedule[]>([])
 const showAddPopup = ref(false)
+const showPeriodsPopup = ref(false)
+const periods = ref<Awaited<ReturnType<AmortizationService['listPeriods']>>>([])
+const periodScheduleId = ref(0)
 const form = ref<any>({})
 
 /** 候选来源交易（摊销计划必须挂在一笔真实交易上：transaction_id 是 NOT NULL + FK） */
@@ -75,6 +97,54 @@ async function load() {
   const db = await getDatabase()
   const svc = new AmortizationService(db)
   list.value = await svc.findAll()
+}
+
+/** 已作废期数 */
+function voidedCount(s: AmortizationSchedule): number {
+  const raw = String((s as unknown as { voidedPeriods?: string }).voidedPeriods ?? '').trim()
+  if (!raw) return 0
+  try {
+    const arr = JSON.parse(raw)
+    return Array.isArray(arr) ? arr.length : 0
+  } catch { return 0 }
+}
+
+function periodStatusLabel(status: string): string {
+  if (status === 'voided') return '已作废'
+  if (status === 'posted') return '已摊销'
+  if (status === 'pending') return '待办未处理'
+  if (status === 'future') return '未到期'
+  return '未摊销'
+}
+
+async function openPeriods(s: AmortizationSchedule) {
+  const db = await getDatabase()
+  const svc = new AmortizationService(db)
+  periodScheduleId.value = s.id
+  try {
+    periods.value = await svc.listPeriods(s.id)
+    showPeriodsPopup.value = true
+  } catch (e: any) {
+    uni.showToast({ title: e?.message || '读取期次失败', icon: 'none' })
+  }
+}
+
+async function doVoidPeriod(p: { key: string; amount: number }) {
+  const res = await uni.showModal({
+    title: '确认作废',
+    content: `作废 ${p.key} 这一期：会冲回该期摊销 ¥${p.amount.toFixed(2)}，且该期不再生成。确认作废？`,
+  })
+  if (!res.confirm) return
+  try {
+    const db = await getDatabase()
+    const svc = new AmortizationService(db)
+    await svc.voidPeriod(periodScheduleId.value, p.key)
+    periods.value = await svc.listPeriods(periodScheduleId.value)
+    await load()
+    uni.showToast({ title: '已作废', icon: 'success' })
+  } catch (e: any) {
+    uni.showToast({ title: e?.message || '作废失败', icon: 'none', duration: 3000 })
+  }
 }
 
 async function loadTxOptions() {
@@ -172,6 +242,11 @@ onShow(() => { accountStore.load(); load() })
 .card-title { font-size: 15px; font-weight: bold; }
 .card-badge { font-size: 11px; color: #9E9790; background: #E8E4DC; padding: 1px 8px; border-radius: 10px; }
 .card-body { display: flex; flex-wrap: wrap; gap: 8px; font-size: 12px; color: #6B6560; }
+.period-row { display: flex; align-items: center; gap: 10px; padding: 6px 0; border-bottom: 1px solid #EDE8E0; font-size: 13px; }
+.period-key { width: 76px; color: #1C1915; }
+.period-status { flex: 1; color: #9E9790; font-size: 12px; }
+.period-amount { width: 90px; text-align: right; color: #6B6560; }
 .empty { text-align: center; color: #9E9790; padding: 30px; font-size: 14px; }
 .fab { position: fixed; bottom: 70px; left: 15px; right: 15px; width: auto; }
 </style>
+
