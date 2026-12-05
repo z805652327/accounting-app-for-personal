@@ -20,6 +20,9 @@
       </div>
       <div class="card-footer">
         <span class="cr-date">到期: {{ item.dueDate }}</span>
+        <!-- R4：原来这里只有底部的「稍后提醒」，点了只弹 toast、一条都不消失。
+             现在每条自带「忽略」，走 PendingService.dismiss()（is_done = -1，DP-09 三态）。 -->
+        <span class="cr-dismiss" @click.stop="doDismiss(item.id)">忽略</span>
       </div>
     </div>
 
@@ -28,7 +31,7 @@
     </div>
 
     <div v-if="list.length > 0" class="bottom-bar">
-      <el-button type="default" size="small" @click="doDismissAll">稍后提醒</el-button>
+      <el-button type="default" size="small" :loading="dismissing" @click="doDismissAll">忽略全部</el-button>
     </div>
   </div>
 </template>
@@ -42,6 +45,7 @@ import type { PendingItem } from '@/types'
 
 const list = ref<PendingItem[]>([])
 const selectedIds = ref<number[]>([])
+const dismissing = ref(false)
 
 function typeName(t: string): string {
   const map: Record<string, string> = { depreciation: '折旧', amortization: '摊销', recurring: '循环' }
@@ -93,8 +97,44 @@ async function doSelected() {
   }
 }
 
+/**
+ * 忽略一条（DP-09 三态：is_done = -1 = 已忽略）。
+ * 语义与"稍后提醒"合并：不做第二套状态，UI 文案统一叫「忽略」。
+ * generateAll() 用已处理行做去重依据，所以忽略过的条目不会被重新造出来。
+ */
+async function doDismiss(id: number) {
+  if (dismissing.value) return
+  dismissing.value = true
+  try {
+    const db = await getDatabase()
+    const svc = new PendingService(db)
+    await svc.dismiss(id)
+    await load()
+    uni.showToast({ title: '已忽略本条，可在生成规则里重新生成', icon: 'none', duration: 2500 })
+  } catch (e: any) {
+    uni.showToast({ title: '忽略失败: ' + (e?.message || '未知错误'), icon: 'none' })
+  } finally {
+    dismissing.value = false
+  }
+}
+
+/** 忽略当前列表里的全部待办 */
 async function doDismissAll() {
-  uni.showToast({ title: '已关闭，下次打开 App 时提醒', icon: 'none' })
+  if (dismissing.value || list.value.length === 0) return
+  const ids = list.value.map(i => i.id)
+  dismissing.value = true
+  try {
+    const db = await getDatabase()
+    const svc = new PendingService(db)
+    for (const id of ids) await svc.dismiss(id)
+    await load()
+    uni.showToast({ title: `已忽略 ${ids.length} 条`, icon: 'none', duration: 2500 })
+  } catch (e: any) {
+    await load()
+    uni.showToast({ title: '忽略失败: ' + (e?.message || '未知错误'), icon: 'none' })
+  } finally {
+    dismissing.value = false
+  }
 }
 
 onShow(() => load())
@@ -116,6 +156,7 @@ onShow(() => load())
 .cr-amount { font-size: 14px; font-weight: 500; font-family: monospace; flex-shrink: 0; }
 .card-footer { display: flex; justify-content: space-between; margin-top: 4px; padding-left: 26px; }
 .cr-date { font-size: 11px; color: #9E9790; }
+.cr-dismiss { font-size: 11px; color: #C44536; padding: 0 2px; }
 .empty { text-align: center; padding: 40px 0; }
 .empty-text { font-size: 14px; color: #9E9790; }
 .bottom-bar { text-align: center; margin-top: 15px; }

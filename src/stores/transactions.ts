@@ -108,6 +108,8 @@ export const useTransactionStore = defineStore('transactions', () => {
       subjectId?: number
       accountId?: number
       txType?: string
+      /** 关键词：备注 / 标签名（仓库侧已转义 `%` `_` `\` 并参数化） */
+      keyword?: string
       /** 上限保护：搜索页原先不传 limit，1 万笔会渲染 5 万个 DOM 节点（审查 D 的 C3） */
       limit?: number
       offset?: number

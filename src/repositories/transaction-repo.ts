@@ -1,5 +1,6 @@
 import type { IDatabase } from '@/database'
 import type { Transaction, JournalEntry } from '@/types'
+import { likePattern } from '@/utils/like'
 
 /** `transactions.source` 的中文名 —— 只用于错误提示（仓库层不依赖 UI 文案表） */
 const SYSTEM_SOURCE_LABELS: Record<string, string> = {
@@ -35,6 +36,11 @@ export interface DetailFilters {
   subjectId?: number
   accountId?: number
   txType?: string
+  /**
+   * 关键词：同时匹配**备注**与**标签名**（LIKE，`%`/`_`/`\` 已转义）。
+   * 空串 / 纯空白 → 不加条件（避免 `LIKE '%%'` 全表扫描）。
+   */
+  keyword?: string
   /** 兼容旧调用方：等价于 page.limit（page 参数优先） */
   limit?: number
   /** 兼容旧调用方：等价于 page.offset（page 参数优先） */
@@ -143,6 +149,19 @@ export class TransactionRepository {
     if (filters.subjectId) { whereSql += ' AND t.subject_id = ?'; params.push(filters.subjectId) }
     if (filters.accountId) { whereSql += ' AND (t.account_id = ? OR t.to_account_id = ?)'; params.push(filters.accountId, filters.accountId) }
     if (filters.txType) { whereSql += ' AND t.tx_type = ?'; params.push(filters.txType) }
+
+    // 关键词：备注 OR 标签名（标签是顺手的高价值项）。空关键词不加条件。
+    // `%` / `_` / `\` 已由 escapeLike 转义，SQL 里统一 ESCAPE '\'；全部参数化。
+    const pattern = likePattern(filters.keyword)
+    if (pattern) {
+      whereSql += ` AND (t.note LIKE ? ESCAPE '\\'
+        OR EXISTS (
+          SELECT 1 FROM transaction_tags tt
+          JOIN tags g ON g.id = tt.tag_id
+          WHERE tt.transaction_id = t.id AND g.name LIKE ? ESCAPE '\\'
+        ))`
+      params.push(pattern, pattern)
+    }
 
     return { whereSql, params }
   }

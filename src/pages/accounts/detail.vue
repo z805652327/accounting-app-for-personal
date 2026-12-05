@@ -11,6 +11,10 @@
       </div>
     </div>
 
+    <div class="edit-bar">
+      <el-button size="small" @click="openEdit">编辑账户</el-button>
+    </div>
+
     <div class="section">
       <div class="section-title">交易记录</div>
       <div v-for="tx in transactions" :key="tx.id" class="tx-item" @click="viewTx(tx)">
@@ -28,6 +32,31 @@
     <div class="delete-bar">
       <el-button type="error" plain @click="confirmDelete">删除账户</el-button>
     </div>
+
+    <!-- Edit dialog（改名 / 改类型 / 改额度） -->
+    <el-dialog v-model="showEdit" title="编辑账户" width="400px" :close-on-click-modal="false">
+      <el-form label-width="80px" size="default">
+        <el-form-item label="名称">
+          <el-input v-model="editForm.name" :maxlength="MAX_ACCOUNT_NAME_LENGTH" />
+        </el-form-item>
+        <el-form-item label="类型">
+          <el-select v-model="editForm.accountType" style="width:100%" :disabled="editEntryCount > 0">
+            <el-option v-for="(label, t) in typeLabels" :key="t" :label="label" :value="t" />
+          </el-select>
+          <div v-if="editEntryCount > 0" class="edit-hint">
+            该账户已有 {{ editEntryCount }} 笔分录，不能改类型（会让历史分录与报表归类矛盾）。
+            请新建一个正确类型的账户并把余额转过去。
+          </div>
+        </el-form-item>
+        <el-form-item v-if="canEditLimit" label="额度">
+          <el-input v-model="editForm.creditLimit" type="number" placeholder="留空 = 未设置" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="showEdit = false">取消</el-button>
+        <el-button type="primary" :loading="editSaving" :disabled="editSaving" @click="saveEdit">保存</el-button>
+      </template>
+    </el-dialog>
 
     <!-- Transfer picker popup -->
     <el-dialog v-model="showTransferPicker" @close="showTransferPicker = false">
@@ -64,7 +93,9 @@ import { ref, computed } from 'vue'
 import {  onLoad  } from '@/uni-shim'
 import { getDatabase } from '@/database/factory'
 import { TransactionRepository, type TransactionDetail } from '@/repositories/transaction-repo'
-import { useAccountStore } from '@/stores/accounts'
+import {
+  useAccountStore, MAX_ACCOUNT_NAME_LENGTH, LIMIT_ACCOUNT_TYPES,
+} from '@/stores/accounts'
 
 const accountStore = useAccountStore()
 const account = ref<any>(null)
@@ -103,6 +134,54 @@ function txTypeName(t: string): string {
 
 function isOutTx(tx: TransactionDetail): boolean {
   return ['expense','salary','asset_purchase','loan_repay','prepaid_amortize','credit_card_spend','investment_buy'].includes(tx.txType)
+}
+
+// ---- 编辑账户（改名 / 改类型 / 改额度）----
+const showEdit = ref(false)
+const editSaving = ref(false)
+const editEntryCount = ref(0)
+const editForm = ref({
+  name: '',
+  accountType: 'cash' as any,
+  creditLimit: '' as string | number,
+})
+const canEditLimit = computed(() =>
+  LIMIT_ACCOUNT_TYPES.includes(editForm.value.accountType as string)
+)
+
+async function openEdit() {
+  if (!account.value || editSaving.value) return
+  editForm.value = {
+    name: account.value.name,
+    accountType: account.value.accountType,
+    creditLimit: account.value.creditLimit ?? '',
+  }
+  editEntryCount.value = await accountStore.countAccountEntries(account.value.id)
+  showEdit.value = true
+}
+
+async function saveEdit() {
+  if (!account.value || editSaving.value) return
+  editSaving.value = true
+  try {
+    const id = account.value.id
+    const originalType = account.value.accountType
+    await accountStore.renameAccount(id, editForm.value.name)
+    if (editForm.value.accountType !== originalType) {
+      await accountStore.changeAccountType(id, editForm.value.accountType)
+    }
+    if (canEditLimit.value) {
+      await accountStore.setCreditLimit(id, editForm.value.creditLimit)
+    }
+    account.value = accountStore.accounts.find(a => a.id === id) ?? account.value
+    showEdit.value = false
+    uni.showToast({ title: '已保存', icon: 'success' })
+  } catch (e: any) {
+    uni.showToast({ title: e?.message || '保存失败', icon: 'none', duration: 3000 })
+    try { editEntryCount.value = await accountStore.countAccountEntries(account.value.id) } catch {}
+  } finally {
+    editSaving.value = false
+  }
 }
 
 function viewTx(tx: TransactionDetail) {
@@ -216,6 +295,8 @@ onLoad(async (opt) => {
 .warnings { margin-top: 6px; }
 .warn-item { font-size: 11px; color: #C44536; background: #FDF4F2; padding: 5px 8px; border-radius: 4px; margin-bottom: 3px; }
 .delete-bar { margin-top: 20px; padding-bottom: 20px; }
+.edit-bar { margin: 8px 0 10px; display: flex; justify-content: flex-end; }
+.edit-hint { font-size: 11px; color: #C44536; line-height: 1.5; margin-top: 4px; }
 
 /* Transfer picker popup */
 .popup-content { padding: 15px; }

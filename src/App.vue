@@ -35,6 +35,13 @@
          而不是裸 `v-else`：以后新增任何状态（例如 relocking）忘了登记，会落到下面那个空兜底分支，
          而不是静默地把 router-view 挂起来。 -->
     <template v-else-if="shouldRenderLedger(status)">
+      <!-- 非 tab 页面（详情 / 搜索 / 报表 / 设置子页…）必须有返回入口。
+           Android 有硬件返回键，但 **Electron 桌面端和浏览器里没有**：
+           详情页进去以后只能点底部 tab 离开，当前位置直接丢掉。
+           只在这类页面显示，4 个 tab 首页不显示（否则会和页内标题打架）。 -->
+      <div v-if="showBackBar" class="back-bar">
+        <span class="back-btn" @click="goBack">‹ 返回</span>
+      </div>
       <div style="flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;padding-bottom:60px;">
         <router-view />
       </div>
@@ -96,6 +103,37 @@ const activeTab = computed(() => {
 
 function switchTab(i: number) {
   router.push(tabs[i].path)
+}
+
+/**
+ * 返回栏：只在「非 tab 顶层页」显示。
+ *
+ * 4 个 tab 页（首页/账户/报表/设置）由 `meta.tab` 标记；其余页面（交易详情、搜索、
+ * 各张报表、设置子页…）在 Electron 桌面端**没有任何返回路径** —— 没有浏览器的后退按钮，
+ * 也没有 Android 的硬件返回键，进去只能点 tab 离开、当前位置全丢。
+ */
+const showBackBar = computed(() => route.meta?.tab === undefined)
+
+async function goBack() {
+  const before = route.fullPath
+  // 优先真的后退一步。**不要用 `history.state.back` 判断**：hash 路由下它经常是 null
+  // （直接输地址进来、或从记事恢复），依赖它会让每次返回都退化成"回首页"—— 实测踩到。
+  if (typeof window !== 'undefined' && window.history.length > 1) {
+    router.back()
+    // 给路由一拍时间：真的动了就结束；没动说明这条历史是入口页（没有上一页），退回首页
+    await new Promise(r => setTimeout(r, 150))
+    if (route.fullPath !== before) return
+  }
+  router.push(tabs[0].path)
+}
+
+/** 桌面端键盘：Esc / Alt+← 也能返回（输入框里按 Esc 时也允许，用户就是想退出编辑） */
+function onKeydown(e: KeyboardEvent) {
+  if (!showBackBar.value) return
+  if (e.key === 'Escape' || (e.altKey && e.key === 'ArrowLeft')) {
+    e.preventDefault()
+    goBack()
+  }
 }
 
 type BootStatus = AppGateStatus
@@ -245,7 +283,12 @@ if (typeof document !== 'undefined') {
 if (typeof window !== 'undefined') {
   window.addEventListener('blur', onWindowBlur)
   window.addEventListener('focus', onWindowFocus)
+  // 桌面端返回：Esc / Alt+←（Electron 没有浏览器的后退按钮）
+  window.addEventListener('keydown', onKeydown)
 }
+onUnmounted(() => {
+  if (typeof window !== 'undefined') window.removeEventListener('keydown', onKeydown)
+})
 
 // ---------------------------------------------------------------------------
 // 原生壳的 appStateChange（Android WebView 有些 ROM 切后台根本不派发
@@ -364,6 +407,19 @@ void bootstrap()
 </script>
 
 <style>
+/* 非 tab 页的返回栏。刻意做得很薄：页面自己有标题区，这里只提供一个「回去」的出口。 */
+.back-bar {
+  display: flex; align-items: center; flex: 0 0 auto;
+  padding: 6px 10px 4px;
+  background: #F2EFE9;
+}
+.back-btn {
+  display: inline-flex; align-items: center;
+  padding: 4px 10px 4px 6px; border-radius: 8px;
+  font-size: 13px; color: #1C1915; cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.back-btn:active { background: rgba(28,25,21,0.07); }
 .save-banner {
   display: flex; align-items: center; gap: 8px;
   background: #C44536; color: #FCFAF7;

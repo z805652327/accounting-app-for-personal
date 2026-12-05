@@ -1,5 +1,16 @@
 <template>
   <div class="page-report">
+    <!-- 期间：与其余 7 张报表一致，读 ?period=YYYY-MM；切换后回写 URL（R6） -->
+    <div class="rpt-header">
+      <span class="rpt-title">辅助分析</span>
+      <span class="rpt-date">{{ periodStr }}</span>
+    </div>
+    <div class="period-bar">
+      <picker mode="date" :value="periodStr" fields="month" @change="onPeriodChange">
+        <div class="period-btn">会计期间 {{ periodStr }}</div>
+      </picker>
+    </div>
+
     <!-- Net Asset Trend -->
     <div class="section" v-if="netAssetTrend.length > 0">
       <div class="section-title">净资产趋势（近6月）</div>
@@ -53,6 +64,7 @@
 import { ref } from 'vue'
 import {  onLoad  } from '@/uni-shim'
 import { getDatabase } from '@/database/factory'
+import router from '@/router'
 
 interface AuxiliaryData {
   netAssetTrend: { period: string; amount: number; barH: number }[]
@@ -63,6 +75,45 @@ interface AuxiliaryData {
 const netAssetTrend = ref<{ period: string; amount: number; barH: number }[]>([])
 const yoyData = ref<{ period: string; income: number; expense: number; surplus: number; mom: number }[]>([])
 const accountDist = ref<{ name: string; balance: number; pct: number; color: string }[]>([])
+
+/**
+ * `'YYYY-MM' / 'YYYY-M' / 'YYYYMM' / 'YYYY-MM-DD'` → `'YYYY-MM'`；非法返回 `''`。
+ * 纯函数（无 Vue 依赖），测试从 SFC 里抠出来直接跑。
+ */
+const normalizePeriod: (raw: any) => string = (raw) => {
+  if (raw === null || raw === undefined) return ''
+  const m = String(raw).trim().match(/^(\d{4})[-/.]?(\d{1,2})/)
+  if (!m) return ''
+  const y = Number(m[1])
+  const mo = Number(m[2])
+  if (!(y >= 1900 && y <= 3000)) return ''
+  if (!(mo >= 1 && mo <= 12)) return ''
+  return y + '-' + String(mo).padStart(2, '0')
+}
+
+/**
+ * 路由参数 → `{ period, year, month }`；缺省/非法 → 当月。
+ * 纯函数，测试可直连（不依赖路由）。
+ */
+const resolvePeriod: (raw: any) => { period: string; year: number; month: number } = (raw) => {
+  const normalized = normalizePeriod(raw)
+  if (normalized) {
+    return {
+      period: normalized,
+      year: Number(normalized.slice(0, 4)),
+      month: Number(normalized.slice(5, 7)),
+    }
+  }
+  const now = new Date()
+  const year = now.getFullYear()
+  const month = now.getMonth() + 1
+  return { period: year + '-' + String(month).padStart(2, '0'), year: year, month: month }
+}
+
+/** 页面上的"当前月"（`YYYY-MM`）—— 6 个月窗口以它为终点，不再是固定的"今天往前 6 个月" */
+const periodStr = ref(resolvePeriod('').period)
+/** 已经算过的期间，避免同一期间重复取数 */
+let loadedPeriod = ''
 
 /**
  * 一次取数，本地算 6 个月 —— 性能修复（REVIEW-D #7）。
@@ -316,23 +367,59 @@ const buildAuxiliaryData: (db: any, year: number, month: number) => Promise<Auxi
   return { netAssetTrend: netAssetTrendOut, yoyData: yoyDataOut, accountDist: accountDistOut }
 }
 
-onLoad(async () => {
-  const now = new Date()
+/** 按当前 `periodStr` 取数；同一期间不重复算（除非 force） */
+async function load(force?: boolean) {
+  const target = resolvePeriod(periodStr.value)
+  periodStr.value = target.period
+  if (!force && loadedPeriod === target.period) return
   try {
     const db = await getDatabase()
-    const data = await buildAuxiliaryData(db, now.getFullYear(), now.getMonth() + 1)
+    const data = await buildAuxiliaryData(db, target.year, target.month)
     netAssetTrend.value = data.netAssetTrend
     yoyData.value = data.yoyData
     accountDist.value = data.accountDist
+    loadedPeriod = target.period
   } catch (e: any) {
     console.error('Auxiliary report error:', e)
     uni.showToast({ title: '加载失败', icon: 'none' })
   }
+}
+
+/**
+ * 切换会计期间：
+ * ① 归一化后作为新的"当前月"，6 个月窗口跟着走到这里；
+ * ② `router.replace` 回写 `?period=` —— 用 replace 不新增历史记录，所以「返回」仍回到报表首页，
+ *    再次进来时参数还在，选中的月份不丢。
+ */
+function onPeriodChange(e: any) {
+  const detail = e && e.detail ? e.detail.value : ''
+  const next = normalizePeriod(detail)
+  if (!next || next === periodStr.value) return
+  periodStr.value = next
+  try {
+    const current = router.currentRoute.value
+    const query = { ...(current.query as Record<string, string>), period: next }
+    void router.replace({ path: current.path, query })
+  } catch (err) {
+    console.error('回写期间参数失败:', err)
+  }
+  void load(true)
+}
+
+onLoad((opt?: any) => {
+  // ?period=YYYY-MM（报表首页会传）；非法/缺省 → 当月
+  periodStr.value = resolvePeriod(opt ? opt.period : '').period
+  void load()
 })
 </script>
 
 <style lang="scss" scoped>
 .page-report { padding: 10px; }
+.rpt-header { text-align: center; margin-bottom: 6px; }
+.rpt-title { font-size: 18px; font-weight: bold; }
+.rpt-date { font-size: 13px; color: #6B6560; display: block; margin-top: 4px; }
+.period-bar { margin-bottom: 10px; text-align: center; }
+.period-btn { display: inline-block; background: #C44536; color: #fff; padding: 4px 16px; border-radius: 20px; font-size: 14px; }
 .section { background: #FDFCF9; border-radius: 6px; padding: 12px; margin-bottom: 8px; }
 .section-title { font-size: 14px; font-weight: bold; margin-bottom: 7px; }
 .trend-chart { display: flex; gap: 6px; align-items: flex-end; height: 100px; }

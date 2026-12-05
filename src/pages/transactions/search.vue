@@ -2,14 +2,43 @@
   <div class="page-search">
     <div class="filters">
       <div class="filter-row">
-        <el-input v-model="filters.startDate" placeholder="开始日期" class="filter-input" />
+        <el-input
+          v-model="filters.keyword"
+          placeholder="搜索备注 / 标签"
+          clearable
+          maxlength="100"
+          class="keyword-input"
+          @keyup.enter="doSearch"
+          @clear="doSearch"
+        />
+        <el-button type="primary" size="small" @click="doSearch">搜索</el-button>
+      </div>
+      <div class="filter-row">
+        <el-date-picker
+          v-model="filters.startDate"
+          type="date"
+          value-format="YYYY-MM-DD"
+          format="YYYY-MM-DD"
+          placeholder="开始日期"
+          clearable
+          class="filter-input"
+          @change="doSearch"
+        />
         <span class="sep">-</span>
-        <el-input v-model="filters.endDate" placeholder="结束日期" class="filter-input" />
+        <el-date-picker
+          v-model="filters.endDate"
+          type="date"
+          value-format="YYYY-MM-DD"
+          format="YYYY-MM-DD"
+          placeholder="结束日期"
+          clearable
+          class="filter-input"
+          @change="doSearch"
+        />
       </div>
       <div class="filter-row">
         <el-input v-model="filters.subjectName" readonly placeholder="科目" @focus="pickSubject()" />
         <el-input v-model="filters.accountName" readonly placeholder="账户" @focus="pickAccount()" class="filter-input" />
-        <el-button type="primary" size="small" @click="doSearch">搜索</el-button>
       </div>
       <div v-if="activeTxType" class="filter-row">
         <span class="type-chip" @click="clearTxType">
@@ -52,6 +81,7 @@ import { useSubjectStore } from '@/stores/subjects'
 import { useAccountStore } from '@/stores/accounts'
 import { useTransactionStore } from '@/stores/transactions'
 import { buildSearchQuery, parseTxTypeParam, txTypeLabel, type SearchQuery } from './search-filters'
+import { normalizeDateInput, validateDateRange } from '@/utils/date-input'
 import type { TransactionDetail } from '@/repositories/transaction-repo'
 
 /** 每页条数：搜索页原先不传 limit，1 万笔会一次性铺 5 万个 DOM 节点（审查 D 的 P0） */
@@ -85,6 +115,7 @@ const hasMore = ref(false)
 const activeTxType = ref<string | null>(null)
 
 const filters = reactive({
+  keyword: '',
   startDate: '',
   endDate: '',
   subjectId: 0,
@@ -136,7 +167,24 @@ async function countMatches(query: SearchQuery): Promise<number> {
   }
 }
 
+/**
+ * 日期归一化 + 区间校验（R4 的 D11）。
+ * 选择器回传的已是 `YYYY-MM-DD`，但手打输入可能是 `2026-5-1`：
+ * 归一化后再比较，非法格式 / 开始晚于结束 → toast 提示，**不静默 0 结果**。
+ */
+function normalizeFilterDates(): boolean {
+  const range = validateDateRange(filters.startDate, filters.endDate)
+  if (!range.ok) {
+    uni.showToast({ title: range.message, icon: 'none' })
+    return false
+  }
+  filters.startDate = range.start
+  filters.endDate = range.end
+  return true
+}
+
 async function doSearch() {
+  if (!normalizeFilterDates()) return
   searched.value = true
   searching.value = true
   try {
@@ -204,6 +252,7 @@ onShow(() => {
   margin-bottom: 10px; border: 1px solid #EDE8E0;
 }
 .filter-row { display: flex; gap: 6px; align-items: center; margin-bottom: 6px; }
+.keyword-input { flex: 1; }
 .sep { color: #9E9790; font-size: 14px; }
 .filter-input { flex: 1; }
 .type-chip {

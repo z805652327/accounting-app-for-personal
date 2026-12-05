@@ -8,11 +8,14 @@
       <div v-for="acc in assetAccounts" :key="acc.id" class="acc-item" @click="viewDetail(acc)">
         <div class="acc-left">
           <span class="acc-name">{{ acc.name }}</span>
-          <span class="acc-type">{{ typeName(acc.accountType) }}</span>
+          <span class="acc-type">{{ typeName(acc.accountType) }}{{ limitText(acc) }}</span>
         </div>
-        <span :class="['acc-balance', acc.balance >= 0 ? 'positive' : 'negative']">
-          ¥{{ formatAmount(acc.balance) }}
-        </span>
+        <div class="acc-right">
+          <span :class="['acc-balance', acc.balance >= 0 ? 'positive' : 'negative']">
+            ¥{{ formatAmount(acc.balance) }}
+          </span>
+          <span class="acc-edit" data-test="acc-edit" @click.stop="openEdit(acc)">编辑</span>
+        </div>
       </div>
       <div v-if="assetAccounts.length === 0" class="empty">暂无资产账户</div>
     </div>
@@ -22,9 +25,12 @@
       <div v-for="acc in liabilityAccounts" :key="acc.id" class="acc-item" @click="viewDetail(acc)">
         <div class="acc-left">
           <span class="acc-name">{{ acc.name }}</span>
-          <span class="acc-type">{{ typeName(acc.accountType) }}</span>
+          <span class="acc-type">{{ typeName(acc.accountType) }}{{ limitText(acc) }}</span>
         </div>
-        <span class="acc-balance negative">¥{{ formatAmount(acc.balance) }}</span>
+        <div class="acc-right">
+          <span class="acc-balance negative">¥{{ formatAmount(acc.balance) }}</span>
+          <span class="acc-edit" data-test="acc-edit" @click.stop="openEdit(acc)">编辑</span>
+        </div>
       </div>
       <div v-if="liabilityAccounts.length === 0" class="empty">暂无负债账户</div>
     </div>
@@ -80,6 +86,36 @@
         <el-button type="primary" @click="addAccount" :loading="saving" :disabled="saving">确认添加</el-button>
       </template>
     </el-dialog>
+
+    <!-- Edit Account Dialog（改名 / 改类型 / 改额度） -->
+    <el-dialog v-model="showEdit" title="编辑账户" width="400px" :close-on-click-modal="false">
+      <el-form label-width="80px" size="default">
+        <el-form-item label="名称">
+          <el-input v-model="editForm.name" placeholder="账户名称" :maxlength="MAX_ACCOUNT_NAME_LENGTH" />
+        </el-form-item>
+        <el-form-item label="类型">
+          <el-select
+            v-model="editForm.accountType"
+            style="width:100%"
+            :disabled="editEntryCount > 0"
+            data-test="edit-type"
+          >
+            <el-option v-for="(label, t) in typeLabels" :key="t" :label="label" :value="t" />
+          </el-select>
+          <div v-if="editEntryCount > 0" class="edit-hint" data-test="type-locked">
+            该账户已有 {{ editEntryCount }} 笔分录，不能改类型（会让历史分录与报表归类矛盾）。
+            请新建一个正确类型的账户并把余额转过去。
+          </div>
+        </el-form-item>
+        <el-form-item v-if="canEditLimit" label="额度">
+          <el-input v-model="editForm.creditLimit" type="number" placeholder="留空 = 未设置" data-test="edit-limit" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="showEdit = false">取消</el-button>
+        <el-button type="primary" :loading="editSaving" :disabled="editSaving" @click="saveEdit">保存</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -87,7 +123,9 @@
 import { ref, computed } from 'vue'
 import {  onShow  } from '@/uni-shim'
 import { getDatabase } from '@/database/factory'
-import { useAccountStore } from '@/stores/accounts'
+import {
+  useAccountStore, MAX_ACCOUNT_NAME_LENGTH, LIMIT_ACCOUNT_TYPES,
+} from '@/stores/accounts'
 import { useSubjectStore } from '@/stores/subjects'
 import type { AccountType } from '@/types'
 
@@ -264,6 +302,70 @@ async function addAccount() {
   }
 }
 
+// ---- 编辑账户（改名 / 改类型 / 改额度）----
+const showEdit = ref(false)
+const editSaving = ref(false)
+const editEntryCount = ref(0)
+const editForm = ref({
+  id: 0,
+  name: '',
+  accountType: 'cash' as AccountType,
+  creditLimit: '' as string | number,
+})
+
+const canEditLimit = computed(() => LIMIT_ACCOUNT_TYPES.includes(editForm.value.accountType))
+
+function limitText(acc: any): string {
+  if (!LIMIT_ACCOUNT_TYPES.includes(acc.accountType)) return ''
+  return acc.creditLimit ? ` · 额度 ¥${acc.creditLimit}` : ''
+}
+
+async function openEdit(acc: any) {
+  if (editSaving.value) return
+  editForm.value = {
+    id: acc.id,
+    name: acc.name,
+    accountType: acc.accountType,
+    creditLimit: acc.creditLimit ?? '',
+  }
+  editEntryCount.value = await accountStore.countAccountEntries(acc.id)
+  showEdit.value = true
+}
+
+async function saveEdit() {
+  if (editSaving.value) return
+  editSaving.value = true
+  try {
+    const id = editForm.value.id
+    const before = accountStore.getById(id)
+    const originalType = before?.accountType
+
+    // 1) 改名
+    await accountStore.renameAccount(id, editForm.value.name)
+
+    // 2) 改类型（有分录时 store 会抛错，这里把原因原样弹出）
+    if (originalType && editForm.value.accountType !== originalType) {
+      await accountStore.changeAccountType(id, editForm.value.accountType)
+    }
+
+    // 3) 额度（只对信用卡/借款/应付款）
+    if (canEditLimit.value) {
+      await accountStore.setCreditLimit(id, editForm.value.creditLimit)
+    }
+
+    showEdit.value = false
+    uni.showToast({ title: '已保存', icon: 'success' })
+  } catch (e: any) {
+    uni.showToast({ title: e?.message || '保存失败', icon: 'none', duration: 3000 })
+    // 类型改不了时刷新一次计数，提示就近显示
+    if (editForm.value.id) {
+      try { editEntryCount.value = await accountStore.countAccountEntries(editForm.value.id) } catch {}
+    }
+  } finally {
+    editSaving.value = false
+  }
+}
+
 function viewDetail(acc: any) {
   uni.navigateTo({ url: `/pages/accounts/detail?id=${acc.id}` })
 }
@@ -297,4 +399,10 @@ onShow(async () => {
 .negative { color: #C44536; }
 .empty { text-align: center; color: #9E9790; padding: 15px; font-size: 13px; }
 .add-btn { padding: 10px 0; }
+.acc-right { display: flex; align-items: center; gap: 8px; }
+.acc-edit {
+  font-size: 11px; color: #2D7D7A; border: 1px solid #CFE3E1;
+  border-radius: 10px; padding: 2px 8px; cursor: pointer;
+}
+.edit-hint { font-size: 11px; color: #C44536; line-height: 1.5; margin-top: 4px; }
 </style>

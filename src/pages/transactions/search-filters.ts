@@ -6,6 +6,8 @@
  * 页面的 `onLoad` 只负责调用，测试可以真跑。
  */
 
+import { normalizeKeyword } from '@/utils/like'
+
 /** 可被 URL 参数筛选的 txType 白名单（与 Transaction.txType 对齐）。 */
 export const SEARCHABLE_TX_TYPES = [
   'income', 'expense', 'transfer', 'salary',
@@ -45,6 +47,8 @@ export interface SearchFilterState {
   endDate: string
   subjectId: number
   accountId: number
+  /** 关键词（备注 / 标签名）；optional 以兼容既有调用方 */
+  keyword?: string
 }
 
 export interface SearchQuery {
@@ -53,6 +57,8 @@ export interface SearchQuery {
   subjectId?: number
   accountId?: number
   txType?: string
+  /** 关键词（备注 / 标签名） */
+  keyword?: string
 }
 
 /** 组装 `txStore.search()` 的参数；`txType` 只写合法值，其余空值不下发。 */
@@ -64,5 +70,8 @@ export function buildSearchQuery(f: SearchFilterState, txType?: string | null): 
   if (f.accountId) q.accountId = f.accountId
   const t = parseTxTypeParam(txType ?? '')
   if (t) q.txType = t
+  // 关键词：去空白 + 截断（空串不下发，仓库侧也就不会拼 `LIKE '%%'`）
+  const keyword = normalizeKeyword(f.keyword)
+  if (keyword) q.keyword = keyword
   return q
 }
