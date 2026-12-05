@@ -7,10 +7,15 @@
 
     <div class="rpt-section">
       <div class="rpt-section-title">资产</div>
-      <div v-for="item in data?.assets || []" :key="item.name" class="rpt-row">
-        <span class="rpt-label">{{ item.name }}</span>
-        <span class="rpt-amount">{{ formatAmount(item.amount) }}</span>
-      </div>
+      <template v-for="(item, idx) in data?.assets || []" :key="item.name + '-' + idx">
+        <!-- 分组标题行不能显示金额：旧实现把 isGroup 行也当普通行渲染，
+             于是「投资资产 ¥0.00」「减：累计折旧 ¥0.00」看起来像资产被清零了。 -->
+        <div v-if="item.isGroup" class="rpt-group-title">{{ item.name }}</div>
+        <div v-else class="rpt-row">
+          <span class="rpt-label">{{ item.name }}</span>
+          <span class="rpt-amount">{{ formatAmount(item.amount) }}</span>
+        </div>
+      </template>
       <div class="rpt-total">
         <span class="rpt-label">资产合计</span>
         <span class="rpt-amount">{{ formatAmount(data?.totalAssets || 0) }}</span>
@@ -19,10 +24,13 @@
 
     <div class="rpt-section">
       <div class="rpt-section-title">负债</div>
-      <div v-for="item in data?.liabilities || []" :key="item.name" class="rpt-row">
-        <span class="rpt-label">{{ item.name }}</span>
-        <span class="rpt-amount">{{ formatAmount(item.amount) }}</span>
-      </div>
+      <template v-for="(item, idx) in data?.liabilities || []" :key="item.name + '-' + idx">
+        <div v-if="item.isGroup" class="rpt-group-title">{{ item.name }}</div>
+        <div v-else class="rpt-row">
+          <span class="rpt-label">{{ item.name }}</span>
+          <span class="rpt-amount">{{ formatAmount(item.amount) }}</span>
+        </div>
+      </template>
       <div class="rpt-total">
         <span class="rpt-label">负债合计</span>
         <span class="rpt-amount">{{ formatAmount(data?.totalLiabilities || 0) }}</span>
@@ -126,6 +134,10 @@ function formatAmount(n: number): string {
   padding: 8px 0; border-bottom: 1px solid #007AFF; margin-bottom: 4px;
 }
 .rpt-row { display: flex; justify-content: space-between; padding: 6px 0; font-size: 14px; }
+.rpt-group-title {
+  font-size: 12px; font-weight: 600; color: #9E9790; letter-spacing: 0.5px;
+  padding: 10px 0 2px; margin-top: 2px;
+}
 .rpt-total {
   display: flex; justify-content: space-between; padding: 8px 0;
   font-size: 15px; font-weight: bold; border-top: 1px solid #ddd; margin-top: 4px;

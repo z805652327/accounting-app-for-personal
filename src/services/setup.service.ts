@@ -1,5 +1,6 @@
 import type { IDatabase } from '@/database'
 import { AccountRepository } from '@/repositories/account-repo'
+import { TransactionRepository } from '@/repositories/transaction-repo'
 import { SubjectResolver } from './subject-resolver'
 import { localDateString } from '@/utils/format'
 
@@ -149,6 +150,13 @@ export class SetupService {
             [txId, leg.accountId, leg.subjectId, leg.direction, leg.amount, txDate]
           )
         }
+        // v6 审计：期初是「金额最大的一次余额变动」，但它不走 JournalEntryBuilder，
+        // 所以 create 记录必须在这里补 —— 否则编辑历史里期初凭证完全没有来处。
+        const txRepo = new TransactionRepository(this.db)
+        await txRepo.recordEditHistory(txId, 'create', {}, {
+          before: null,
+          after: await txRepo.buildEntrySnapshot(txId),
+        })
       }
 
       // 审查 A/P2-3：完成标志落 app_settings（不依赖分录存在性），

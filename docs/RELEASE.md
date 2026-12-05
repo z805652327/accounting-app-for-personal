@@ -12,28 +12,83 @@
 | 包名 | `com.finbook.app` |
 | 版本 | 1.1.0（`package.json` 是唯一真源） |
 | versionCode | `major*10000 + minor*100 + patch` → **1.1.0 = 10100**（由 `build/version.cjs` 计算，见 §2.5） |
-| 已有 Release | 无（0 个） |
-| Actions 产物 | 13 次构建全部成功；artifact **保留 30 天**（2026-05-27 那批已于 2026-08 过期） |
-| 本机可用 APK | `release/FinBook-1.1.0-debug.apk`（6.04 MB，debug 签名，来自 CI 第 13 次构建 85d219e）——**只能自测，禁止对外分发** |
+| 账本 schema | **v6**（`edit_history.before_json/after_json` + 分录级审计；v2 软删 → v3 批次归属 → v4 来源标记 → v5 作废期次） |
+| 测试 | `npx vitest run` = **91 files / 1310 passed / 1 skipped**（skip 是 WG2 的 electron e2e，需 `FINBOOK_ELECTRON_E2E=1`） |
+| 入口体积 | `npx vite build` 入口 JS **约 253 kB**（gzip 约 88 kB），Element Plus 已按需引入 |
+| 已有 Release | **0 个**（从来没发过） |
+| 签名密钥 | **已生成**（本机 `D:\临时项目\dsh test\finbook-release\`，仓库外），4 个 GitHub Secret **还没配** |
+| Actions 现状 | 2026-11-30 ~ 12-05 的 3 次构建全挂在「Test gate」（**测试其实全绿**，是门禁解析 ANSI 日志的 bug，`622fc16` 已修）；更早的 2026-11-29 16:03 及以前是绿的 |
+| 本机可用 APK | `release/FinBook-1.1.0-debug.apk`（6.04 MB，debug 签名，来自 2026-05 的 CI 构建 85d219e）——**比当前代码旧 6 个月，只能自测，禁止对外分发** |
+| 桌面端 | 生产构建（Electron 42 + 真 `finbook://app/` 协议 + 主进程 SQL 守卫）已跑通全流程，见 §0.2 |
 
-结论：**现在没有任何一个链接能给别人下载**。要么把本地这个 APK 发出去（**不行**：它是 debug 签名，见 §2 的不可逆问题），要么先跑一次发布流程（下面第 1 条）。
+结论：**现在没有任何一个链接能给别人下载**。要么把本地那个 APK 发出去（**不行**：它是 debug 签名且已过期，见 §2 的不可逆问题），要么先配 Secret 再打 tag（下面第 1 条）。
+
+### 0.2 桌面端已验证到什么程度（2026-12-05）
+
+用 `--remote-debugging-port` 的原生 CDP 驱动真实 Electron 生产构建（不是浏览器 mock）：
+
+- 全新安装 → 建档向导 → 期初一张平衡凭证 → 首页数字与资产负债表对得上
+- 14 种交易类型逐条入账，分录模板逐条比对（借贷科目/方向/金额/l3 归集）
+- 编辑 / 软删 / 恢复 / 永久删 → 报表实时认账；`edit_history` 留 `create`/`user_edit`/`delete`/`restore` 且带分录前后摘要（只追加）
+- 系统凭证（期初/年结/折旧/摊销/定期/转账/*_void）在详情页只读并给出来源提示
+- 折旧：新增配置 → 修改/终止/作废某期 → 作废写反向凭证且该期永久跳过
+- 12 张报表逐个打开，资产负债表恒等式与现金流分类核对
+- 杀进程重启：数据不丢、无 `.tmp` 残留、外部 `sql.js` 验盘借贷平衡
+- 控制台 0 error、外部网络请求 0 条（CSP 只放 `'self'`）
 
 ### 发布前 checklist（每次发版逐条打勾）
 
 发布 = 打一个 `v*` tag。CI 会**硬阻断**下面任何一条不满足的情况：
 
 - [ ] **1. 正式 keystore 的 4 个 Secret 已配置**（`ANDROID_KEYSTORE_BASE64` / `_PASSWORD` / `ANDROID_KEY_ALIAS` / `ANDROID_KEY_PASSWORD`）。
-      没配 → tag 构建直接失败（不会退化成 debug 签名，理由见 §2）。
+      没配 → tag 构建直接失败（不会退化成 debug 签名，理由见 §2 与 §0.5）。
 - [ ] **2. `package.json.version` 已改成这次要发的版本**，且 **tag 与它逐字一致**（`v1.1.0` ↔ `1.1.0`）。
       不一致 → CI 在构建前失败；否则 Release 资产名 `FinBook-<version>.apk` 与 tag 对不上，直链 404。
 - [ ] **3. 版本号每段 ≤ 99**（`versionCode` 依赖这一点保证单调）。不改 `versionCode` 公式。
 - [ ] **4. 本地 `npx tsc --noEmit` = 0 error、`npm test` 全绿**。
-      CI 会在 typecheck 之后、build 之前跑全量测试（`TZ=Asia/Shanghai`），失败即阻断；skip 预算 1 条（electron e2e）。
+      CI 会在 typecheck 之后、build 之前跑全量测试（`TZ=Asia/Shanghai`），失败即阻断；
+      skip 预算 1 条（electron e2e）。判定读的是 **vitest 的 JSON 报告**（`build/check-test-report.mjs`），
+      不是人读的汇总行 —— 后者在 CI 里带 ANSI 颜色，正是 2026-11-30~12-05 三连红的原因。
 - [ ] **5. 没有把 `android/` 的手工修改当成"已修好"**：`android/` 被 gitignore，CI 每次重新生成，
       只有 CI 里的 `sed`/`patch` 会生效。要改 Android 配置请改 `.github/workflows/build-apk.yml`。
       当前 CI 已强制：`allowBackup="false"`、`versionCode`/`versionName` 注入、release 签名块。
 - [ ] **6. 发完之后核对三件事**：Release 页上资产名是 `FinBook-<version>.apk`（**没有** `-debugkey` 后缀）、
       `.sha256` 与文件一致、Release 说明里的 versionCode 正确。
+
+### 0.5 如果我不用 keystore 呢？
+
+先说结论：**不用 keystore，就没有"可以给别人下载的正式 APK"这条路**。签名不是可选项 —— Android 装包必须带签名，只有三种可能：用你的私钥签、用一把公开的测试私钥签、或者让 Google 用它的私钥签。
+
+四条路，按实际后果排：
+
+| 方案 | 能出正式直链吗 | 老用户能覆盖升级吗 | 代价 |
+|---|---|---|---|
+| **A. 用已经生成好的这把**（推荐） | 能 | 能 | 2 分钟：粘 4 个 Secret |
+| **B. 不用 keystore，只出 `-debugkey` 自测包** | **不能**（tag 构建硬失败） | **不能保证** | 每次重装大概率要卸载 → 账本没了 |
+| **C. 把一把固定的 debug keystore 提交进仓库** | 能（但要拆掉硬失败门禁） | 能 | 私钥进公开仓库：谁都能签一个你手机认的"更新包" |
+| **D. 上 Google Play，用它的应用签名** | 能（走商店） | 能（丢了还能重置上传密钥） | 25 美元 + 审核 + 国内基本分发不了 |
+
+逐条为什么：
+
+**B（最直觉的那种）的实际后果**
+`-debugkey` 包是用 Android 测试私钥签的，而 GitHub 的 runner 上这把私钥是 **构建时自动生成的一次性密钥**：
+同一个 commit 跑两次，签名大概率都不一样。于是连"自己装自己升级"都做不到 ——
+要装新包必须先卸载旧包，而 `accounting.db` 就在应用私有目录，卸载即删（`allowBackup` 也已是 `false`）。
+所以 B 只适合"跑一次、看一眼、数据反正不要了"。而且 tag 构建会**硬失败**，你连 Release 链接都拿不到。
+
+**C 是最接近"我就不想管密钥"的可行方案**，但它是拿安全换省事：
+把私钥文件提交到一个 public 仓库，等于把"签更新包"的能力公开给所有人。
+对一个只有你自己用的记账 App 来说风险不致命（没人有兴趣伪造），但它**并不比 A 更省事** ——
+A 只是把文件 base64 之后粘 4 个框，C 要改 workflow、拆掉 `exit 1` 那道门禁、再把二进制提交进仓库。
+
+**D** 是唯一"密钥不归你保管"的正规形态，代价是要上架、要审核、要有开发者账号；而且一旦上架，
+以后每次发版都得走商店审核，国内还得有 Google Play 的访问条件。个人账本用不着。
+
+**唯一"完全不用签名的分发方式"是 Web/PWA**（见 §4）：`dist/` 丢到静态托管，手机浏览器打开就能记账。
+代价是数据住浏览器存储（清缓存/换浏览器就没了），不适合长期保存账本。
+
+> 签名的不可逆性只在**首次对外分发**那一刻生效。现在一次都没发过，所以现在换不换密钥都还是免费的；
+> 而一旦有第二个人装了正式包，这把私钥就锁死了，丢了就永远失去覆盖升级能力。
 
 ### 一次性准备：签名密钥交给谁？（最常见的困惑）
 
@@ -183,6 +238,10 @@ node build/version.cjs check-tag v1.1.0 1.1.0   # tag 与 package.json 一致才
 ---
 
 ## 3. 国内网络友好的分发（GitHub 慢的话）
+
+> ⚠️ 下面举例用的 `release/FinBook-1.1.0-debug.apk` 是 2026-05-27 的包，**比当前代码旧 6 个月**
+> （没有 schema v6、没有本轮修掉的几十个 P0）。只适合验证"分发链路通不通"，不要拿它记真账。
+> 要给别人用，先按 §1 打 tag 出正式包。
 
 把 `release/FinBook-1.1.0-debug.apk` 直接上传到任意一处，得到一个链接/二维码：
 

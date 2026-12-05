@@ -37,6 +37,10 @@ export interface JournalInput {
   prepaidAmount?: number
   disposalProceeds?: number
   disposalReason?: string
+  /** 资产名称（固定资产购置时用来给账户/折旧配置命名；不再被丢弃） */
+  assetName?: string
+  /** 投资品名称（买入时归集账户的名称，仅建账户时使用） */
+  l3SubjectName?: string
 }
 
 /** 单条待入账分录（纯数据结构，不含 id / 交易 id） */
@@ -78,6 +82,9 @@ const DEPRECIATION_SUBJECT_BY_ASSET_CODE: Record<string, string> = {
 
 /** 借贷平衡容差：半分钱 */
 export const BALANCE_TOLERANCE = 0.005
+
+/** 数量专用取整（4 位小数）：份额可以有 0.25 / 1.005 这种值，用金额的 round2 会把它们悄悄改掉 */
+const roundQty = (x: number | null | undefined): number => Math.round((Number(x) || 0) * 1e4) / 1e4
 
 /**
  * 单笔金额上界 —— 与导入侧 `import-pipeline.ts` 的 `MAX_AMOUNT = 1e12` 同口径。
@@ -501,10 +508,10 @@ export class JournalEntryBuilder {
     originalCost: number,
   ): void {
     if (!row) return
-    const qty = round2(row.quantity)
-    const remainingQty = round2(row.remainingQty)
+    const qty = roundQty(row.quantity)
+    const remainingQty = roundQty(row.remainingQty)
     if (!(qty > 0)) return
-    const soldQty = round2(Math.max(0, qty - remainingQty))
+    const soldQty = roundQty(Math.max(0, qty - remainingQty))
     if (soldQty <= 0) return
     const soldCost = round2(Math.max(0, originalCost - round2(row.remainingCost)))
     this.lotCarry = { soldQty, soldCost }
@@ -540,7 +547,7 @@ export class JournalEntryBuilder {
     )
     return rows.map(r => ({
       id: Number(r.id),
-      qty: round2(r.qty),
+      qty: roundQty(r.qty),
       unitCost: Number(r.unitCost) || 0,
       materialized: round2(r.flag) < 0,
       alive: Number(r.isDeleted) === 0,
@@ -556,7 +563,7 @@ export class JournalEntryBuilder {
       if (!m.alive && !m.materialized) { qty += m.qty; cost += markerCost }
       else if (m.alive && m.materialized) { qty -= m.qty; cost -= markerCost }
     }
-    return { qty: round2(qty), cost: round2(cost) }
+    return { qty: roundQty(qty), cost: round2(cost) }
   }
 
   /** 写侧同步：把虚拟调整落地到批次行（幂等），在事务内调用 */
@@ -582,7 +589,7 @@ export class JournalEntryBuilder {
        WHERE l.l3_subject_id = ? AND l.remaining_qty > 0 AND ${JournalEntryBuilder.ACTIVE_LOT}`,
       [l3SubjectId]
     )
-    const q = round2(sum?.q ?? 0)
+    const q = roundQty(sum?.q ?? 0)
     const c = round2(sum?.c ?? 0)
 
     if (!(q > 0)) {
@@ -592,7 +599,7 @@ export class JournalEntryBuilder {
         `INSERT INTO investment_lots (l3_subject_id, buy_date, quantity, unit_cost, remaining_qty, remaining_cost)
          VALUES (?, ?, ?, ?, ?, ?)`,
         [l3SubjectId, this.safeDate(new Date().toISOString().slice(0, 10)),
-         round2(dQty), unit, round2(dQty), round2(dCost)]
+         roundQty(dQty), unit, roundQty(dQty), round2(dCost)]
       )
       return
     }
@@ -618,7 +625,7 @@ export class JournalEntryBuilder {
       `INSERT INTO investment_lots
         (transaction_id, l3_subject_id, buy_date, quantity, unit_cost, remaining_qty, remaining_cost)
        VALUES (?, ?, ?, ?, ?, 0, 0)`,
-      [txId, l3SubjectId, date, round2(sellQty), Math.round((releasedCost / sellQty) * 1e6) / 1e6]
+      [txId, l3SubjectId, date, roundQty(sellQty), Math.round((releasedCost / sellQty) * 1e6) / 1e6]
     )
   }
 
@@ -648,10 +655,28 @@ export class JournalEntryBuilder {
     return this.lotTxIdColumn
   }
 
+  /**
+   * 买入数量推导（保留 4 位小数：场内 A 股是整数，场外基金/理财常见 2~4 位）。
+   * 显式 quantity 优先；否则用 总金额 ÷ 单价；都拿不到时按 1 股（老行为）。
+   */
+  private deriveQuantity(input: JournalInput): number {
+    const raw = input.quantity && input.quantity > 0
+      ? input.quantity
+      : input.unitPrice && input.unitPrice > 0
+        ? input.amount / input.unitPrice
+        : 1
+    const q = Math.round(raw * 1e4) / 1e4
+    return q > 0 ? q : 1
+  }
+
   private async persistInvestmentLot(txId: number, input: JournalInput): Promise<void> {
     const l3 = input.l3SubjectId
     if (!l3) return // 没有归集账户就无法建批次，但不影响分录本身
-    const qty = round2(input.quantity && input.quantity > 0 ? input.quantity : 1)
+    // 数量推导：显式数量 > 总金额/单价 > 1 股。
+    // 旧实现只认显式数量，而投资买入表单只填「单价 + 总金额」（没有数量框），
+    // 于是每次买入都建出 1 股、单价=用户输入的单价、成本却是总金额的批次 ——
+    // 卖出时按 1 股算持仓，"卖出 1000 股超过持仓 1"直接卡死（2026-12-05 桌面实测）。
+    const qty = this.deriveQuantity(input)
     const unitCost = round2(
       input.unitPrice && input.unitPrice > 0 ? input.unitPrice : input.amount / (qty || 1)
     )
@@ -706,7 +731,7 @@ export class JournalEntryBuilder {
     if (!l3) return
     const before = await this.getLotSummary(l3)
     const sellQty = input.quantity && input.quantity > 0
-      ? Math.min(round2(input.quantity), before.totalQty)
+      ? Math.min(roundQty(input.quantity), before.totalQty)
       : before.totalQty
     const ratio = before.totalQty > 0 ? sellQty / before.totalQty : 0
     const releasedCost = round2(before.totalCost * ratio)
@@ -750,8 +775,11 @@ export class JournalEntryBuilder {
     if (!depCode) return // 该资产科目不计提折旧
 
     let assetAccountId = input.l3SubjectId ?? null
+    // 用户填了「资产名称」就必须用它：旧实现只认 note，没写备注时账户名变成「固定资产」、
+    // 折旧配置名变成科目名（电子设备），用户在账户列表里根本认不出这是自己刚买的那台电脑。
+    const typedName = String(input.assetName ?? '').trim()
     if (!assetAccountId) {
-      const assetName = input.note || '固定资产'
+      const assetName = typedName || input.note || '固定资产'
       const subjectCode = await this.accountRepo.getNextSubjectCode(input.subjectId)
       assetAccountId = await this.accountRepo.create({
         name: assetName,
@@ -762,7 +790,7 @@ export class JournalEntryBuilder {
     }
 
     const depSubjId = await this.resolve.id(depCode)
-    const assetName = input.note || subject.name || '固定资产'
+    const assetName = typedName || input.note || subject.name || '固定资产'
 
     // account_id UNIQUE：先删后建，编辑多少次都只有一行（JE-07）
     await this.db.execute('DELETE FROM depreciation_configs WHERE account_id = ?', [assetAccountId])
@@ -864,6 +892,10 @@ export class JournalEntryBuilder {
     // JE-09: 入口解析科目，绝不让 subjectId=0 的分录落库
     let subjectId = Number(raw.subjectId) || 0
     if (subjectId <= 0 && hasSplits) subjectId = input.splits![0].subjectId
+    // 先按三级明细（= accounts.id）回推：投资买入/卖出、估值调整、资产处置、购置
+    // 这类交易的科目本来就只能来自"选了哪个投资品/资产账户"，不能退到付款账户的科目 ——
+    // 退到付款账户会让「买 ETF」记成「Dr 活期存款」，投资资产永远不增加（2026-12-05 桌面实测）。
+    if (subjectId <= 0 && input.l3SubjectId) subjectId = await this.getAccountSubjectId(input.l3SubjectId)
     if (subjectId <= 0 && input.accountId) subjectId = await this.getAccountSubjectId(input.accountId)
     if (!(subjectId > 0)) throw new Error('科目不能为空：subjectId<=0 且无法从分拆/账户回推')
     input.subjectId = subjectId
@@ -1380,7 +1412,7 @@ export class JournalEntryBuilder {
     const adj = await this.lotMarkerAdjustment(l3SubjectId)
     return {
       totalCost: round2((result?.cost ?? 0) + adj.cost),
-      totalQty: round2((result?.qty ?? 0) + adj.qty),
+      totalQty: roundQty((result?.qty ?? 0) + adj.qty),
     }
   }
 

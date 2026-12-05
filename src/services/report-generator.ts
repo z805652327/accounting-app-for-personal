@@ -280,6 +280,17 @@ export class ReportGenerator {
       assets.push(groupHeader('其他资产'), ...otherAssets)
     }
 
+    /**
+     * 分组标题与紧随其后的明细同名时去掉标题。
+     * 例：`groupHeader('投资资产')` + 12100 的明细行「投资资产」→ 报表上两行同名，
+     * 一行是标题（旧实现还带个 ¥0.00），读起来像"投资资产被清零"。
+     */
+    const dropRedundantGroupHeaders = (items: BalanceSheetItem[]): BalanceSheetItem[] =>
+      items.filter((it, i) => {
+        const next = items[i + 1]
+        return !(it.isGroup && next && !next.isGroup && next.name === it.name)
+      })
+
     // Liabilities — grouped
     const liabilityL1s = allSubjects
       .filter(s => s.subjectType === 'liability' && s.level === 1)
@@ -359,7 +370,9 @@ export class ReportGenerator {
 
     return {
       date,
-      assets, liabilities, equity,
+      assets: dropRedundantGroupHeaders(assets),
+      liabilities: dropRedundantGroupHeaders(liabilities),
+      equity,
       totalAssets,
       totalLiabilities,
       totalEquity,

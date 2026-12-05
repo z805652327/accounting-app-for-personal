@@ -60,7 +60,7 @@ export function amountFieldFor(type: string): 'amount' | 'grossAmount' | 'market
 
 /** 必须显式选择 L2 科目的类型。未选就报错，绝不猜（UI-05）。 */
 export const SUBJECT_REQUIRED = new Set([
-  'income', 'expense', 'salary', 'loan_receive',
+  'income', 'expense', 'salary', 'loan_receive', 'loan_repay',
   'prepaid_amortize', 'asset_purchase', 'credit_card_spend',
 ])
 
@@ -330,6 +330,11 @@ export function buildPayload(args: BuildPayloadArgs): any {
     p[key] = kind === 'int' ? Math.trunc(parsed.value) : parsed.value
   }
   if (form.disposalReason) p.disposalReason = form.disposalReason
+  // 资产购置：把「资产名称」透给 builder —— 否则账户名/折旧配置名只能用备注或科目名
+  if (type === 'asset_purchase') {
+    const name = String(form.l3SubjectName ?? '').trim()
+    if (name) p.assetName = name
+  }
   return p
 }
 

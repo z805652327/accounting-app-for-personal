@@ -136,6 +136,9 @@
         <el-form-item label="还款账户">
           <el-input v-model="form.accountName" readonly placeholder="选择付款账户" @focus="pickAccount()" />
         </el-form-item>
+        <el-form-item label="还哪笔负债">
+          <el-input v-model="form.subjectName" readonly placeholder="选择负债科目" @focus="pickSubject('liability')" />
+        </el-form-item>
         <el-form-item label="还款总额">
           <el-input v-model="form.amount" type="number" placeholder="还款总额" />
         </el-form-item>
@@ -207,7 +210,7 @@
           <el-input v-model="form.accountName" readonly placeholder="选择信用卡" @focus="pickAccount('credit_card')" />
         </el-form-item>
         <el-form-item label="还款账户">
-          <el-input v-model="form.toAccountName" readonly placeholder="选择付款账户" @focus="pickAccount()" />
+          <el-input v-model="form.toAccountName" readonly placeholder="选择付款账户" @focus="pickToAccount()" />
         </el-form-item>
         <el-form-item label="还款金额">
           <el-input v-model="form.amount" type="number" placeholder="还款金额" />
@@ -373,7 +376,6 @@ onLoad(async (opt) => {
   } catch (e) {
     console.error('加载科目/账户失败:', e)
   }
-  console.log('Accounts loaded:', accountStore.accounts.length)
   loadTags()
   if (opt?.type) type.value = opt.type
   if (!opt?.id) return
@@ -473,7 +475,11 @@ function pickSubject(filter?: string) {
         .map(s => ({ label: `${s.code} ${s.name}`, value: s.id }))
 
       if (l2Items.length === 0) {
-        uni.showToast({ title: '该一级科目下无二级科目' })
+        // 一级科目下没有二级（20100 信用卡欠款 / 21100 短期借款 / 10100 现金 / 14100 待摊费用 …）。
+        // 这些一级科目本身就是可直接记账的末级科目（分录模板里 resolve.id('50803') 也是这么用的），
+        // 旧实现这里弹「该一级科目下无二级科目」直接 return → 借款记账根本选不出负债科目。
+        form.value.subjectId = l1Choice.value
+        form.value.subjectName = l1Choice.label
         return
       }
 
@@ -543,12 +549,10 @@ function pickL3Subject(filter?: string) {
 }
 
 function pickAccount(typeFilter?: string) {
-  console.log('pickAccount called, accounts:', accountStore.accounts.length, 'filter:', typeFilter)
   const items = accountStore.accounts
     .filter(a => !typeFilter || a.accountType === typeFilter)
     .map(a => ({ label: a.name + '  ¥' + Math.abs(a.balance).toFixed(0), value: a.id }))
 
-  console.log('pickAccount items:', items.length)
   if (items.length === 0) {
     uni.showToast({ title: '暂无账户（已加载' + accountStore.accounts.length + '个），请在账户页面添加' })
     return
