@@ -154,8 +154,10 @@ describe('workflow 静态断言（防止 CI 被改回旧实现）', () => {
     // （CI 里 CI=true 会给那行加 ANSI，旧正则永远匹配不到 → 门禁恒红，见 build/check-test-report.mjs）
     expect(text).toMatch(/check-test-report\.mjs/)
     expect(text).not.toMatch(/没解析到 vitest 的 Tests 汇总行/)
-    // 必须在 build 之前
-    expect(text.indexOf('npm run test:ci')).toBeLessThan(text.indexOf('npx vite build'))
+    // 测试必须在构建**之后**：11 条断言是拿真实 dist/ 产物验的（相对路径、chunk 体积、
+    // 按需引入的组件样式…），它们用 it.skipIf(!existsSync(dist)) 包着。
+    // 先测后构建会让它们在 CI 里静默 skip（2026-12-05 实测 skip 12 > 预算 1）。
+    expect(text.indexOf('npx vite build')).toBeLessThan(text.indexOf('npm run test:ci'))
   })
 
   it('allowBackup 必须被改成 false 并断言成功', () => {

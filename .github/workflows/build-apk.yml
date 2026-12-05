@@ -59,6 +59,14 @@ jobs:
         # 所以从"只加脚本"升级为门禁；如果它因他人并行改动而红，删掉本步骤即可回退。
         run: npm run typecheck
 
+      # 构建必须在测试之前：有 11 条断言是**对着真实产物**验的（dist/index.html 相对路径、
+      # 主 chunk 体积、按需引入的 12 个组件样式、sql.js 只剩默认构建…），
+      # 这些用例用 `it.skipIf(!existsSync(dist))` 包着。旧顺序（先测后构建）导致它们在 CI 里
+      # 全部静默 skip —— 于是 skip 预算门禁一上线就报「skip 12 超过预算 1」，
+      # 而本地因为 dist 在，永远是 1。
+      - name: Build web assets
+        run: npx vite build
+
       - name: 'Test gate (B3: 全量测试，失败即阻断)'
         timeout-minutes: 15
         env:
@@ -76,9 +84,6 @@ jobs:
             echo "::error::vitest 退出码 $TEST_STATUS"
             exit 1
           fi
-
-      - name: Build web assets
-        run: npx vite build
 
       - name: Verify relative asset paths (BF-02)
         # Electron 走 file://、Capacitor 走 https://localhost，都要求 dist/index.html 用相对路径。
