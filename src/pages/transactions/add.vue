@@ -172,7 +172,7 @@
       <!-- Asset Purchase -->
       <template v-if="type === 'asset_purchase'">
         <el-form-item label="资产分类">
-          <el-input v-model="form.subjectName" readonly placeholder="选择资产分类" @focus="pickSubject('asset')" />
+          <el-input v-model="form.subjectName" readonly placeholder="选择资产分类" @focus="pickSubject('asset', true)" />
         </el-form-item>
         <el-form-item label="资产名称">
           <el-input v-model="form.l3SubjectName" placeholder="如：联想笔记本" />
@@ -286,7 +286,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed } from 'vue'
+import { ref, computed, watch } from 'vue'
 import {  onLoad  } from '@/uni-shim'
 import { useSubjectStore } from '@/stores/subjects'
 import { useAccountStore } from '@/stores/accounts'
@@ -358,6 +358,28 @@ const form = ref({
   tagIds: [] as number[],
   splits: [] as { subjectId: number; subjectName: string; amount: string }[],
 })
+
+/**
+ * 分拆模式下 `form.amount` 必须是分项合计。
+ *
+ * 分拆表单里**没有**金额输入框（只有每项金额），但编辑一笔已有的分拆支出时
+ * `buildEditFormState` 会把主表金额 200 回填进 form.amount；
+ * 用户把某一项从 120 改成 130 之后，校验会报「分拆合计 ¥210 与金额 ¥200 不一致」，
+ * 而界面上根本没有可以改这个 200 的地方 → 分拆交易改不动（2026-12-05 桌面实测）。
+ * 所以这里把表头金额跟着分项合计走。
+ *
+ * 注意：必须放在 `form` 声明**之后** —— watch 的 getter 会立即求值，
+ * 提前引用 form 会直接抛 "Cannot access 'form' before initialization"（TDZ）。
+ */
+watch(
+  () => [splitMode.value, form.value.splits.map(s => s.amount)],
+  () => {
+    if (!splitMode.value) return
+    const sum = form.value.splits.reduce((n, s) => n + (Number(s.amount) || 0), 0)
+    form.value.amount = sum > 0 ? String(Math.round(sum * 100) / 100) : ''
+  },
+  { deep: true },
+)
 
 /** 校验/提交共用同一个上下文（科目/账户白名单） */
 function formContext() {
@@ -451,7 +473,16 @@ onLoad(async (opt) => {
   }
 })
 
-function pickSubject(filter?: string) {
+/**
+ * 科目选择器。
+ * @param filter 一级科目的 subjectType 过滤（asset/expense/income/liability）
+ * @param skipL3 选完二级就结束，不再往下问「三级明细/已有账户」。
+ *   资产购置必须传 true：否则一旦该资产分类下已经有账户，选择器就只允许「选已有账户」，
+ *   表单里那个「资产名称」输入框写了也没用；更糟的是选了已有账户后
+ *   `persistAssetPurchaseSideEffects` 会按 account_id **覆盖**上一台设备的折旧配置
+ *   （原值/期数被新值替换），账面直接错（2026-12-05 桌面实测：买第二台设备会吃掉第一台）。
+ */
+function pickSubject(filter?: string, skipL3 = false) {
   // Step 1: pick L1 subject
   const l1Items = subjectStore.subjects
     .filter(s => s.level === 1 && (!filter || s.subjectType === filter))
@@ -491,6 +522,14 @@ function pickSubject(filter?: string) {
           const l2Choice = l2Items[res2.tapIndex]
 
           // Step 3: check for L3 children (subjects + accounts)
+          // 资产购置只到二级：资产这一台/那一台由表单的「资产名称」决定，见 pickSubject 注释
+          if (skipL3) {
+            form.value.subjectId = l2Choice.value
+            form.value.subjectName = l2Choice.label
+            form.value.l3SubjectId = null
+            form.value.l3SubjectName = ''
+            return
+          }
           const l3Subjects = subjectStore.subjects
             .filter(s => s.level === 3 && s.parentId === l2Choice.value && s.code && s.name && s.isActive)
             .map(s => ({ label: `${s.code} ${s.name}`, value: s.id }))

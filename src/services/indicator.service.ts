@@ -10,6 +10,66 @@ export interface IndicatorResult {
   numerator: number
   denominator: number
   formulaDesc: string
+  /** 公式求值失败的原因（有值就表示 value 不可信，UI 应显示「—」而不是 0） */
+  error?: string
+}
+
+/**
+ * 只支持 `+ - * / ( )` 与数字的算术求值器。
+ *
+ * 为什么不用 `new Function` / `eval`：Electron 主窗口的 CSP 是 `script-src 'self'`，
+ * 不含 `'unsafe-eval'`，`new Function('return 1')` 会直接抛 EvalError。
+ * 旧实现正好栽在这上面 —— 桌面端 10 个内置指标**全部**显示 0，
+ * 而 catch 把原因吞成「计算错误」，页面上完全看不出是被 CSP 拦了
+ * （2026-12-05 桌面实测；同样的代码在 Node 里跑是好的，所以单测也测不出来）。
+ */
+export function evalArithmetic(input: string): number {
+  const src = input.replace(/\s+/g, '')
+  let i = 0
+  const peek = (): string => src[i] ?? ''
+
+  const parseExpr = (): number => {
+    let v = parseTerm()
+    while (peek() === '+' || peek() === '-') {
+      const op = src[i++]
+      const r = parseTerm()
+      v = op === '+' ? v + r : v - r
+    }
+    return v
+  }
+
+  const parseTerm = (): number => {
+    let v = parseFactor()
+    while (peek() === '*' || peek() === '/') {
+      const op = src[i++]
+      const r = parseFactor()
+      v = op === '*' ? v * r : v / r
+    }
+    return v
+  }
+
+  const parseFactor = (): number => {
+    const ch = peek()
+    if (ch === '+') { i += 1; return parseFactor() }
+    if (ch === '-') { i += 1; return -parseFactor() }
+    if (ch === '(') {
+      i += 1
+      const v = parseExpr()
+      if (peek() !== ')') throw new Error('括号不匹配')
+      i += 1
+      return v
+    }
+    const start = i
+    while (/[0-9.]/.test(peek())) i += 1
+    if (start === i) throw new Error(`无法解析：${src.slice(i) || '(空)'}`)
+    const n = Number(src.slice(start, i))
+    if (!Number.isFinite(n)) throw new Error(`数字非法：${src.slice(start, i)}`)
+    return n
+  }
+
+  const value = parseExpr()
+  if (i !== src.length) throw new Error(`多余字符：${src.slice(i)}`)
+  return value
 }
 
 export class IndicatorService {
@@ -110,13 +170,14 @@ export class IndicatorService {
           denominator: 0,
           formulaDesc: ind.formula,
         })
-      } catch {
+      } catch (e) {
         results.push({
           indicator: ind,
           value: 0,
           numerator: 0,
           denominator: 0,
           formulaDesc: `${ind.formula} (计算错误)`,
+          error: (e as Error).message || '计算错误',
         })
       }
     }
@@ -175,13 +236,13 @@ export class IndicatorService {
     // Safety: only allow digits, operators, parens, decimal points, whitespace
     const sanitized = expr.replace(/\s+/g, '')
     if (!/^[\d+\-*/().]+$/.test(sanitized)) {
-      throw new Error(`Invalid expression: ${sanitized}`)
+      throw new Error(`公式含非法字符：${sanitized}`)
     }
 
-    // Safe eval — only arithmetic
-    const result = new Function(`return (${sanitized})`)()
+    // 纯手写算术求值（不用 eval / new Function：CSP 的 script-src 'self' 会拦掉）
+    const result = evalArithmetic(sanitized)
     if (typeof result !== 'number' || !isFinite(result)) {
-      throw new Error(`Computation error: ${sanitized}`)
+      throw new Error(`计算无意义（除零？）：${sanitized}`)
     }
     return result
   }

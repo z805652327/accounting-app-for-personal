@@ -787,6 +787,18 @@ export class JournalEntryBuilder {
         accountType: 'fixed_asset',
         subjectId: input.subjectId,
       })
+    } else {
+      // 明着选了「已有资产账户」：如果它已经在计提折旧，这次购置会覆盖掉原配置
+      // （depreciation_configs.account_id 是 UNIQUE，下面要 DELETE + INSERT），
+      // 等于把上一台设备的原值/期数悄悄改掉。宁可炸掉让用户另建资产。
+      // 编辑路径不受影响：`update()` 会先 clearSideEffects 把本交易的配置删掉。
+      const existing = await this.db.queryOne<{ id: number }>(
+        'SELECT id FROM depreciation_configs WHERE account_id = ?', [assetAccountId]
+      )
+      if (existing) {
+        throw new Error('该资产账户已在计提折旧，不能再叠加购置（会把原折旧配置覆盖掉）；'
+          + '请另填新的「资产名称」购置，或先到折旧管理终止原配置')
+      }
     }
 
     const depSubjId = await this.resolve.id(depCode)

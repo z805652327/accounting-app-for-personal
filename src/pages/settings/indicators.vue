@@ -5,7 +5,11 @@
       <div class="eval-title">本月指标（{{ ym }}）</div>
       <div v-for="r in evaluated" :key="r.indicator.id" class="eval-row">
         <span class="eval-name">{{ r.indicator.name }}</span>
-        <span class="eval-value">{{ r.value.toFixed(r.indicator.decimalPlaces) }}</span>
+        <span
+          class="eval-value"
+          :class="{ 'eval-err': !!r.error }"
+          :title="r.error || r.formulaDesc"
+        >{{ r.error ? '—' : r.value.toFixed(r.indicator.decimalPlaces) }}</span>
       </div>
     </div>
 
@@ -205,6 +209,7 @@ onShow(() => { subjectStore.load(); load(); doRefresh() })
 .eval-row { display: flex; justify-content: space-between; padding: 4px 0; }
 .eval-name { color: rgba(255,255,255,0.9); font-size: 13px; }
 .eval-value { color: #D4A853; font-size: 13px; font-weight: 500; }
+.eval-err { color: #C44536; cursor: help; }
 .card { background: #FDFCF9; border-radius: 6px; padding: 12px; margin-bottom: 6px; }
 .card-hd { display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; }
 .card-name { font-size: 14px; font-weight: bold; }
